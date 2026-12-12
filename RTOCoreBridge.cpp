@@ -1032,6 +1032,10 @@ void correctRunningDecelerations(std::vector<Sample> &samples) {
                 if (std::abs(sample.elapsedSeconds - previous.elapsedSeconds - 1.0) >= 0.001
                     || std::abs(*sample.timestampUnixSeconds - *previous.timestampUnixSeconds - 1.0) >= 0.001
                     || *sample.distanceMeters < *previous.distanceMeters
+                    // Distance-based backfill replaces these stop readings later.
+                    // Shifting them forward now would create a false speed rebound.
+                    || (*speeds[i] < kMinimumMovingSpeedMetersPerSecond
+                        && *sample.distanceMeters > *previous.distanceMeters + kDistanceEpsilon)
                     || (i > start && *speeds[i] > *speeds[i - 1] + 0.05)) {
                     valid = false;
                     break;

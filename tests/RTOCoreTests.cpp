@@ -836,6 +836,7 @@ std::vector<std::uint8_t> makeDecelerationFIT(std::uint8_t sport, const std::str
             : variation == "distance reset" && second == 34 ? 0U : static_cast<std::uint32_t>(distance * 100));
         appendUInt32(data, variation == "missing speed" && second == 34 ? UINT32_MAX
             : variation == "new acceleration" && second == 40 ? 5'000U
+            : variation == "stop with distance" && second >= 37 ? 0U
             : static_cast<std::uint32_t>(speed(second - 3) * 1'000));
     }
     return makeFIT(data);
@@ -1453,7 +1454,8 @@ void checkStartupCadenceParity() {
 
 void checkConservativeRunningDeceleration() {
     RTOCoreErrorV1 error{};
-    for (const std::string variation : {"", "missing distance", "missing speed", "gap", "distance reset", "new acceleration"}) {
+    for (const std::string variation : {"", "missing distance", "missing speed", "gap", "distance reset",
+                                        "new acceleration", "stop with distance"}) {
         TemporaryFIT running(makeDecelerationFIT(1, variation), "rto-deceleration-running.fit");
         TemporaryFIT cycling(makeDecelerationFIT(2, variation), "rto-deceleration-control.fit");
         auto *session = rto_session_create_v1(running.utf8Path().c_str(), &error);
