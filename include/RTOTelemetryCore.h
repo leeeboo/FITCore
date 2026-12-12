@@ -73,6 +73,13 @@ RTO_CORE_EXPORT RTOTelemetrySession *rto_core_parse_bytes_v1(
 RTO_CORE_EXPORT RTOTelemetrySession *rto_core_parse_file_v1(
     const char *utf8_path, const RTOCoreParseOptionsV1 *options,
     RTOCoreDetailedErrorV1 *out_error);
+/* First valid session sport in file order. Generic (0) is a valid sport. */
+RTO_CORE_EXPORT bool rto_series_sport_v1(const RTOTelemetrySession *session, uint8_t *out_sport);
+/* Pauses are ordered by recording time. For a wall-clock start, add the
+ * durations of all previous pauses to the active start. */
+RTO_CORE_EXPORT size_t rto_series_pause_count_v1(const RTOTelemetrySession *session);
+RTO_CORE_EXPORT bool rto_series_copy_pause_v1(const RTOTelemetrySession *session,
+    size_t index, double *out_active_start, double *out_duration);
 /* Empty input creates a valid empty value series, unlike parsing an empty FIT.
  * Normalization and all subsequent sampling remain in the common C++ core. */
 RTO_CORE_EXPORT RTOTelemetrySession *rto_series_create_v1(

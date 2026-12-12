@@ -1246,6 +1246,13 @@ void checkPauseDisableEventTypes() {
         assert(session != nullptr);
         assert(rto_session_duration_v1(session) == 3.0);
         assert(rto_session_wall_duration_v1(session) == 13.0);
+        assert(rto_series_pause_count_v1(session) == 1);
+        double start = -1.0, duration = -1.0;
+        assert(rto_series_copy_pause_v1(session, 0, &start, &duration));
+        assert(start == 2 && duration == 10);
+        assert(!rto_series_copy_pause_v1(session, 1, &start, &duration));
+        assert(!rto_series_copy_pause_v1(session, 0, nullptr, &duration));
+        assert(!rto_series_copy_pause_v1(nullptr, 0, &start, &duration));
         RTOTelemetrySnapshotV2 resumed{};
         assert(rto_session_sample_v2(session, 3.0, &resumed, &error));
         assert(resumed.elapsed_seconds == 3.0);
@@ -1986,6 +1993,11 @@ void checkCadenceSportUnits() {
         RTOCoreErrorV1 error{};
         auto *session = rto_session_create_v1(file.utf8Path().c_str(), &error);
         assert(session);
+        std::uint8_t code = 42;
+        assert(rto_series_sport_v1(session, &code) == (sport != 255));
+        assert(code == (sport == 255 ? 0 : sport));
+        assert(!rto_series_sport_v1(session, nullptr));
+        assert(rto_series_pause_count_v1(session) == 0);
         const bool rpm = sport == 2 || sport == 21;
         const auto expectedBit = rpm ? RTO_VALID_CADENCE_RPM : RTO_VALID_CADENCE_SPM;
         const auto otherBit = rpm ? RTO_VALID_CADENCE_SPM : RTO_VALID_CADENCE_RPM;

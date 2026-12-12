@@ -135,6 +135,7 @@ struct TimerPause {
 
 struct SessionData {
     std::optional<std::int32_t> fileUTCOffsetSeconds;
+    std::optional<std::uint8_t> sport;
     std::vector<Sample> samples;
     std::vector<RTORoutePointV1> routePoints;
     std::vector<RTOAltitudePointV2> altitudePoints;
@@ -1068,8 +1069,11 @@ void correctRunningDecelerations(std::vector<Sample> &samples) {
 
 SessionData makeSessionData(FITParseResult result) {
     const bool smoothCOROSAltitude = result.hasCorosFileID;
+    SessionData data;
+    data.fileUTCOffsetSeconds = result.fileUTCOffsetSeconds;
     std::vector<const FITRawSession *> sportSessions;
     for (const auto &session : result.sessions) {
+        if (!data.sport && session.sport) data.sport = session.sport;
         if (session.startTime) sportSessions.push_back(&session);
     }
     std::stable_sort(sportSessions.begin(), sportSessions.end(), [](const auto *a, const auto *b) {
@@ -1096,8 +1100,6 @@ SessionData makeSessionData(FITParseResult result) {
         }
         // Mirror Swift's timestamp-free fallback exactly: retain every record
         // in parse order, assign elapsed=index, and leave date/timestamp nil.
-        SessionData data;
-        data.fileUTCOffsetSeconds = result.fileUTCOffsetSeconds;
         data.samples.reserve(result.records.size());
         for (std::size_t index = 0; index < result.records.size(); ++index) {
             data.samples.push_back(makeSample(
@@ -1136,8 +1138,6 @@ SessionData makeSessionData(FITParseResult result) {
             waitingForAltitudeResume = false;
         }
     }
-    SessionData data;
-    data.fileUTCOffsetSeconds = result.fileUTCOffsetSeconds;
     data.samples.reserve(records.size() + result.laps.size());
     for (const FITRawRecord &record : records) {
         data.samples.push_back(makeSample(record, &timeline, 0.0, cadenceIsRPM(record)));
@@ -3390,6 +3390,26 @@ RTOTelemetrySession *rto_series_create_v1(const RTOCoreSampleV1 *samples, size_t
     });
 }
 
+bool rto_series_sport_v1(const RTOTelemetrySession *session, uint8_t *outSport) {
+    if (outSport) *outSport = 0;
+    if (!session || !outSport || !session->data.sport) return false;
+    *outSport = *session->data.sport;
+    return true;
+}
+
+size_t rto_series_pause_count_v1(const RTOTelemetrySession *session) {
+    return session ? session->data.timerPauses.size() : 0;
+}
+
+bool rto_series_copy_pause_v1(const RTOTelemetrySession *session, size_t index,
+                              double *outActiveStart, double *outDuration) {
+    if (!session || !outActiveStart || !outDuration || index >= session->data.timerPauses.size()) return false;
+    const auto &pause = session->data.timerPauses[index];
+    *outActiveStart = pause.activeElapsedSeconds;
+    *outDuration = pause.endUnixSeconds - pause.stopUnixSeconds;
+    return true;
+}
+
 size_t rto_series_sample_count_v1(const RTOTelemetrySession *session) {
     return session ? session->data.samples.size() : 0;
 }
@@ -3462,7 +3482,7 @@ bool rto_series_equal_v1(const RTOTelemetrySession *lhs, const RTOTelemetrySessi
     if (!lhs || !rhs) return lhs == rhs;
     const auto &a = lhs->data;
     const auto &b = rhs->data;
-    if (a.fileUTCOffsetSeconds != b.fileUTCOffsetSeconds || a.samples.size() != b.samples.size()
+    if (a.sport != b.sport || a.fileUTCOffsetSeconds != b.fileUTCOffsetSeconds || a.samples.size() != b.samples.size()
         || a.caloriePoints.size() != b.caloriePoints.size() || a.timerPauses != b.timerPauses) return false;
     for (std::size_t index = 0; index < a.samples.size(); ++index)
         if (!sameSample(a.samples[index], b.samples[index])) return false;
@@ -3490,6 +3510,7 @@ RTOTelemetrySession *rto_series_trim_v1(const RTOTelemetrySession *session,
         const auto ascentOffset = first.totalAscentMeters;
         SessionData result;
         result.fileUTCOffsetSeconds = source.fileUTCOffsetSeconds;
+        result.sport = source.sport;
         for (const TimerPause &pause : source.timerPauses) {
             if (pause.activeElapsedSeconds >= start && pause.activeElapsedSeconds <= end) {
                 result.timerPauses.push_back({
