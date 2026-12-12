@@ -137,42 +137,42 @@ std::size_t checkedAdd(
 }
 
 template <typename T>
-T exactInteger(double value, std::size_t fieldOffset) {
+std::optional<T> optionalInteger(double value) noexcept {
     if (!std::isfinite(value)
         || std::trunc(value) != value
         || value < static_cast<double>(std::numeric_limits<T>::lowest())
         || value > static_cast<double>(std::numeric_limits<T>::max())) {
-        throw malformedRecord(fieldOffset);
+        return std::nullopt;
     }
     return static_cast<T>(value);
+}
+
+template <typename T>
+T exactInteger(double value, std::size_t fieldOffset) {
+    const auto result = optionalInteger<T>(value);
+    if (!result) throw malformedRecord(fieldOffset);
+    return *result;
 }
 
 double semicirclesToDegrees(double value) noexcept {
     return value * 180.0 / 2'147'483'648.0;
 }
 
-std::optional<std::uint32_t> expandedTimestamp(
+std::uint32_t expandedTimestamp(
     std::optional<std::uint32_t> lastTimestamp,
     std::uint32_t offset,
     std::size_t recordOffset
 ) {
-    if (!lastTimestamp) {
-        return std::nullopt;
-    }
-    const std::uint64_t candidate =
+    if (!lastTimestamp) throw malformedRecord(recordOffset);
+    std::uint64_t candidate =
         (static_cast<std::uint64_t>(*lastTimestamp) & ~0x1FULL)
         + offset;
-    if (candidate > std::numeric_limits<std::uint32_t>::max()) {
+    if (candidate < *lastTimestamp) candidate += 0x20U;
+    // All-ones is the invalid FIT timestamp, even when it fits in uint32.
+    if (candidate >= std::numeric_limits<std::uint32_t>::max()) {
         throw malformedRecord(recordOffset);
     }
-    std::uint32_t timestamp = static_cast<std::uint32_t>(candidate);
-    if (timestamp < *lastTimestamp) {
-        if (timestamp > std::numeric_limits<std::uint32_t>::max() - 0x20U) {
-            throw malformedRecord(recordOffset);
-        }
-        timestamp += 0x20U;
-    }
-    return timestamp;
+    return static_cast<std::uint32_t>(candidate);
 }
 
 void applyCompressedSpeedDistance(
@@ -332,6 +332,12 @@ ParsedMessage parseDataMessage(
 
     for (const FITFieldDefinition &field : definition.fields) {
         const std::size_t fieldOffset = reader.offset();
+        // A compressed header replaces field 253 in a reused definition.
+        // Consuming those bytes here would shift all remaining fields.
+        if (compressedTimestamp && field.number == kTimestampField) {
+            if (field.size != 4 || (field.baseType & 0x1F) != 6) throw malformedRecord(fieldOffset);
+            continue;
+        }
         const FITByteView bytes = reader.readBytes(field.size);
         if (definition.globalMessageNumber == kDeveloperDataIDMessage) {
             if (field.number == 1 && bytes.size == 16) {
@@ -370,7 +376,13 @@ ParsedMessage parseDataMessage(
         }
 
         if (field.number == kTimestampField) {
-            parsed.timestamp = exactInteger<std::uint32_t>(*value, fieldOffset);
+            // A bad numeric channel need not discard other valid record data.
+            // Structural metadata and timer messages still require exact values.
+            if (definition.globalMessageNumber == kRecordMessage) {
+                parsed.timestamp = optionalInteger<std::uint32_t>(*value);
+            } else {
+                parsed.timestamp = exactInteger<std::uint32_t>(*value, fieldOffset);
+            }
         }
 
         switch (definition.globalMessageNumber) {
@@ -403,10 +415,10 @@ ParsedMessage parseDataMessage(
                 }
                 break;
             case 3:
-                parsed.record.heartRate = exactInteger<std::uint8_t>(*value, fieldOffset);
+                parsed.record.heartRate = optionalInteger<std::uint8_t>(*value);
                 break;
             case 4:
-                parsed.record.cadence = exactInteger<std::uint8_t>(*value, fieldOffset);
+                parsed.record.cadence = optionalInteger<std::uint8_t>(*value);
                 break;
             case 5:
                 parsed.record.distanceMeters = *value / 100.0;
@@ -417,10 +429,10 @@ ParsedMessage parseDataMessage(
                 }
                 break;
             case 7:
-                parsed.record.powerWatts = exactInteger<std::uint16_t>(*value, fieldOffset);
+                parsed.record.powerWatts = optionalInteger<std::uint16_t>(*value);
                 break;
             case 13:
-                parsed.record.temperatureCelsius = exactInteger<std::int8_t>(*value, fieldOffset);
+                parsed.record.temperatureCelsius = optionalInteger<std::int8_t>(*value);
                 break;
             case 39:
                 parsed.record.verticalOscillationCentimeters = *value / 100.0;
@@ -432,7 +444,8 @@ ParsedMessage parseDataMessage(
                 parsed.record.groundContactTimeMilliseconds = *value / 10.0;
                 break;
             case 53:
-                parsed.record.fractionalCadence = exactInteger<std::uint8_t>(*value, fieldOffset) / 128.0;
+                if (const auto fraction = optionalInteger<std::uint8_t>(*value))
+                    parsed.record.fractionalCadence = *fraction / 128.0;
                 break;
             case 73:
                 parsed.record.speedMetersPerSecond = *value / 1000.0;

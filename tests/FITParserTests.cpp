@@ -184,6 +184,69 @@ void testCompressedTimestampAndDistance() {
         && *result.records[1].distanceMeters == 2.0);
 }
 
+void testCompressedTimestampBoundaries() {
+    const auto parse = [](const std::vector<std::uint8_t> &data) {
+        const auto file = makeFIT(data);
+        return FITParser().parse({file.data(), file.size()});
+    };
+    const auto malformed = [&](const std::vector<std::uint8_t> &data) {
+        try {
+            parse(data);
+            assert(false);
+        } catch (const FITError &error) {
+            assert(error.kind() == FITErrorKind::malformedRecord);
+        }
+    };
+    std::vector<std::uint8_t> data;
+    appendDefinition(data, {{253, 4, 0x86}, {3, 1, 2}});
+    auto missing = data;
+    missing.insert(missing.end(), {0x89, 151});
+    malformed(missing);
+    data.push_back(0);
+    appendUInt32(data, 1000);
+    data.push_back(150);
+    auto reused = data;
+    reused.insert(reused.end(), {0x89, 151, 0x81, 152});
+    const auto records = parse(reused).records;
+    assert(records.size() == 3 && records[1].timestamp == 1001 && records[1].heartRate == 151);
+    assert(records[2].timestamp == 1025 && records[2].heartRate == 152);
+    appendDefinitionForLocal(data, 1, {{253, 2, 0x84}, {3, 1, 2}});
+    data.insert(data.end(), {0xA9, 150});
+    malformed(data);
+
+    data.clear();
+    appendDefinition(data, {{253, 4, 0x86}, {3, 1, 2}});
+    data.push_back(0);
+    appendUInt32(data, UINT32_MAX - 2);
+    data.insert(data.end(), {150, 0x9E, 151});
+    assert(parse(data).records.back().timestamp == UINT32_MAX - 1);
+    data.insert(data.end(), {0x9F, 152});
+    malformed(data);
+    data[data.size() - 2] = 0x81;
+    malformed(data);
+}
+
+void testOutOfRangeRecordIntegers() {
+    std::vector<std::uint8_t> data;
+    appendDefinition(data, {{253, 4, 0x88}, {3, 4, 0x88}});
+    data.push_back(0);
+    appendUInt32(data, 0x7F7FFFFF); // Largest finite float.
+    appendUInt32(data, 0x7F7FFFFF);
+    const auto invalid = makeFIT(data);
+    try {
+        FITParser().parse({invalid.data(), invalid.size()});
+        assert(false);
+    } catch (const FITError &error) {
+        assert(error.kind() == FITErrorKind::noRecordMessages);
+    }
+    data.push_back(0);
+    appendUInt32(data, 0x447A0000); // 1000
+    appendUInt32(data, 0x7F7FFFFF);
+    const auto mixed = makeFIT(data);
+    const auto records = FITParser().parse({mixed.data(), mixed.size()}).records;
+    assert(records.size() == 1 && records.front().timestamp == 1000 && !records.front().heartRate);
+}
+
 void testCompressedSpeedAndDistanceFallbacks() {
     for (bool packedFirst : {false, true}) {
         std::vector<std::uint8_t> data;
@@ -402,6 +465,8 @@ int main() {
         testRecordFieldsAndCRC();
         testZeroHeaderCRC();
         testCompressedTimestampAndDistance();
+        testCompressedTimestampBoundaries();
+        testOutOfRangeRecordIntegers();
         testCompressedSpeedAndDistanceFallbacks();
         testDistanceAnchorRespectsCompressedPrecision();
         testStructuralErrors();
