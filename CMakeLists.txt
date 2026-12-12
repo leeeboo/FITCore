@@ -1,0 +1,55 @@
+cmake_minimum_required(VERSION 3.24)
+project(FITCore LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(PROJECT_IS_TOP_LEVEL)
+    include(CTest)
+endif()
+if(MSVC)
+    add_compile_options(/utf-8 /W4 /WX /permissive-)
+endif()
+
+option(FITCORE_BUILD_SESSION "Build the session C ABI in addition to the parser" ON)
+
+add_library(rto_fit_primitives STATIC
+    fit/FITByteReader.cpp
+    fit/FITCRC.cpp
+    fit/FITFieldDecoder.cpp)
+target_include_directories(rto_fit_primitives PUBLIC fit)
+
+add_library(rto_fit_parser STATIC fit/FITParser.cpp)
+target_link_libraries(rto_fit_parser PUBLIC rto_fit_primitives)
+
+if(FITCORE_BUILD_SESSION)
+    add_library(rto_core STATIC RTOCoreBridge.cpp)
+    add_library(FITCore::FITCore ALIAS rto_core)
+    target_include_directories(rto_core PUBLIC include)
+    target_link_libraries(rto_core PRIVATE rto_fit_parser)
+endif()
+
+if(BUILD_TESTING)
+    function(fitcore_add_test target source library)
+        add_executable(${target} tests/${source})
+        target_link_libraries(${target} PRIVATE ${library})
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(${target} PRIVATE -UNDEBUG)
+        endif()
+        add_test(NAME ${target} COMMAND ${target})
+    endfunction()
+
+    fitcore_add_test(rto_fit_primitives_tests FITPrimitivesTests.cpp rto_fit_primitives)
+    fitcore_add_test(rto_fit_parser_tests FITParserTests.cpp rto_fit_parser)
+    if(FITCORE_BUILD_SESSION)
+        find_package(Threads REQUIRED)
+        fitcore_add_test(rto_core_tests RTOCoreTests.cpp rto_core)
+        target_include_directories(rto_core_tests PRIVATE .)
+        target_link_libraries(rto_core_tests PRIVATE Threads::Threads)
+        fitcore_add_test(rto_core_interop_tests RTOCoreInteropTests.cpp rto_core)
+        target_link_libraries(rto_core_interop_tests PRIVATE Threads::Threads)
+    endif()
+endif()

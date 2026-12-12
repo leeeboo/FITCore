@@ -1,0 +1,31 @@
+FITCore
+Copyright (c) 2026 Leeeboo. All rights reserved.
+
+Extracted from https://github.com/leeeboo/Resolve-Telemetry-Overlay
+at b50b902c0391464da4f291e46d94ba2ced336a07 on 2026-12-12.
+The following source paths are relative to that revision.
+
+  core/fit/                       -> fit/
+  core/RTOCoreBridge.cpp          -> RTOCoreBridge.cpp
+  core/tests/                     -> tests/
+  core/include/RTOTelemetryCore.h -> include/RTOTelemetryCore.h
+  bridge/include/RTOCoreBridge.h  -> include/RTOCoreBridge.h
+
+Only the relative C header include changed in the imported files. The build
+manifests and Swift import test are specific to FITCore. No plug-in SDK,
+product UI, network client or third-party runtime is included.
+
+The shared C++ implementation was consolidated from bridge/windows/core/ and
+bridge/windows/RTOCoreBridgeWindows.cpp at RTO revision
+c2162cfa75fbf73419a086d90053a83082130a86. RTO's original Swift source snapshot
+was taken from revision 2c5f0180a761510e779e95bc6cb8a60cef1f96b8. See section 1
+of Docs/PROVENANCE_AND_LICENSING.md in the source repository.
+
+The RTO license and original source-snapshot license and notices are preserved
+in LICENSE-RTO and LICENSE-SOURCE-SNAPSHOT.md. The latter includes the
+PolyForm Noncommercial 1.0.0 URL and the Source-Share Addendum.
+Required Notice: Copyright (c) 2026 Leeeboo and DataLayer Studio contributors.
+
+FITCore's LICENSE does not override any third-party rights or obligations.
+Commercial release requires the project owner to confirm and record sufficient
+rights for every retained source file and contribution.
