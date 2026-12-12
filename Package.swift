@@ -3,7 +3,8 @@ import PackageDescription
 
 let package = Package(
     name: "FITCore",
-    platforms: [.macOS(.v12)],
+    // std::filesystem requires iOS 13 even when the client targets a newer OS.
+    platforms: [.macOS(.v12), .iOS(.v13)],
     products: [.library(name: "CRTOCore", targets: ["CRTOCore"])],
     targets: [
         .target(
