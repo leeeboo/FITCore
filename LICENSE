@@ -1,73 +1,21 @@
-FITCore Proprietary Source License 1.0
+MIT License
 
-Copyright (c) 2026 Leeeboo. All rights reserved.
+Copyright (c) 2026 Leeeboo and FITCore contributors.
 
-“Software” means the FITCore source code, documentation,
-artwork, build files, and binaries that are owned by Leeeboo and distributed
-with this license. “Licensor” means Leeeboo, the owner of this repository.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-1. Ownership
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
 
-The Software is proprietary. No ownership, patent, trademark, or other
-intellectual-property right is transferred by this license.
-
-2. Limited noncommercial permission
-
-While you are authorized to access the repository, you may view, run, copy,
-and modify the Software solely for personal evaluation, education, research,
-or internal noncommercial development. This permission is non-exclusive,
-non-transferable, revocable, and does not include any right to distribute the
-Software or make it available to another person.
-
-3. Commercial use reserved exclusively to the Licensor
-
-Only the Licensor may use the Software for a commercial purpose. No other
-person or entity may, without the Licensor's prior written permission:
-
-- sell, license, rent, sublicense, or monetize the Software;
-- distribute the Software as part of a paid or revenue-generating product;
-- use the Software to provide paid services, consulting, hosting, or support;
-- use the Software internally in support of a commercial business activity;
-- use the Software to develop or operate a competing commercial product; or
-- obtain direct or indirect commercial advantage from the Software.
-
-4. No redistribution or public disclosure
-
-Except with the Licensor's prior written permission, you may not publish,
-redistribute, sublicense, disclose, or provide the Software, modified versions,
-source code, or binaries to any third party. You may not remove or alter this
-license, copyright notices, attribution notices, or proprietary markings.
-
-5. Contributions
-
-Unless a separate written agreement applies, by intentionally submitting a
-contribution you grant the Licensor a perpetual, worldwide, irrevocable,
-royalty-free, transferable, and sublicensable license to use, reproduce,
-modify, distribute, and commercially exploit that contribution. A contributor
-does not receive a right to use the Software commercially.
-
-6. Third-party materials
-
-This license applies only to material owned by the Licensor. Third-party and
-source-snapshot materials remain governed by their respective licenses and
-notices. Nothing in this license expands rights granted by those materials.
-
-7. Termination
-
-Any breach immediately terminates the permissions granted by this license.
-Upon termination, you must stop using the Software and destroy all copies in
-your possession or control, except copies that applicable law requires you to
-retain.
-
-8. No warranty and limitation of liability
-
-THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
-PURPOSE, TITLE, AND NON-INFRINGEMENT. TO THE MAXIMUM EXTENT PERMITTED BY LAW,
-THE LICENSOR WILL NOT BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY
-ARISING FROM THE SOFTWARE OR ITS USE.
-
-9. Separate permissions
-
-Any permission not expressly granted is reserved. A commercial or distribution
-license is valid only when granted in writing by the Licensor.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

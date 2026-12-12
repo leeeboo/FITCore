@@ -1,5 +1,5 @@
 FITCore
-Copyright (c) 2026 Leeeboo. All rights reserved.
+Copyright (c) 2026 Leeeboo. Distributed under the MIT License.
 
 Extracted from https://github.com/leeeboo/Resolve-Telemetry-Overlay
 at b50b902c0391464da4f291e46d94ba2ced336a07 on 2026-12-12.
@@ -21,11 +21,14 @@ c2162cfa75fbf73419a086d90053a83082130a86. RTO's original Swift source snapshot
 was taken from revision 2c5f0180a761510e779e95bc6cb8a60cef1f96b8. See section 1
 of Docs/PROVENANCE_AND_LICENSING.md in the source repository.
 
-The RTO license and original source-snapshot license and notices are preserved
-in LICENSE-RTO and LICENSE-SOURCE-SNAPSHOT.md. The latter includes the
-PolyForm Noncommercial 1.0.0 URL and the Source-Share Addendum.
-Required Notice: Copyright (c) 2026 Leeeboo and DataLayer Studio contributors.
+On 2026-12-12 the project owner confirmed the authority to license the
+extracted FITCore code and authorized its distribution under the MIT License
+in LICENSE. This grant covers the code, tests, documentation and build
+files in FITCore. It does not relicense either upstream application, its
+assets or its trademarks.
 
-FITCore's LICENSE does not override any third-party rights or obligations.
-Commercial release requires the project owner to confirm and record sufficient
-rights for every retained source file and contribution.
+LICENSE-RTO and LICENSE-SOURCE-SNAPSHOT.md preserve the historical terms of
+the source snapshots for provenance only. They impose no additional
+conditions on this MIT grant for FITCore.
+
+Required Notice: Copyright (c) 2026 Leeeboo and DataLayer Studio contributors.
