@@ -536,15 +536,28 @@ ParsedMessage parseDataMessage(
         }
         const auto &desc = description->second;
         const auto &name = desc.normalizedFieldName;
-        const bool isStrydPower = strydDevelopers[field.developerDataIndex]
-            && (name == "power" || name == "strydpower")
-            && (!desc.nativeMessage || *desc.nativeMessage == kRecordMessage)
+        const bool isStrydRecord = strydDevelopers[field.developerDataIndex]
+            && (!desc.nativeMessage || *desc.nativeMessage == kRecordMessage);
+        const bool isStrydPower = isStrydRecord && (name == "power" || name == "strydpower")
             && (!desc.nativeField || *desc.nativeField == 7);
-        if (!isStrydPower && name != "airpower" && name != "formpower" && name != "legspringstiffness") {
+        const bool isTemperature = isStrydRecord && name == "strydtemperature"
+            && (!desc.nativeField || *desc.nativeField == 13);
+        const bool isHumidity = isStrydRecord && name == "strydhumidity" && !desc.nativeField;
+        if (!isStrydPower && !isTemperature && !isHumidity
+            && name != "airpower" && name != "formpower" && name != "legspringstiffness") {
             continue;
         }
         const auto value = decodeFITNumber(bytes, *desc.fitBaseTypeID, definition.endian);
         if (value) {
+            if (isTemperature || isHumidity) {
+                const double scaled = desc.scaledValue(*value);
+                if (isTemperature && scaled >= -128 && scaled <= 126) {
+                    parsed.record.strydTemperatureCelsius = static_cast<int>(std::round(scaled));
+                } else if (isHumidity && scaled >= 0 && scaled <= 100) {
+                    parsed.record.strydHumidityPercent = static_cast<int>(std::round(scaled));
+                }
+                continue;
+            }
             if (isStrydPower) {
                 const double watts = desc.scaledValue(*value);
                 if (std::isfinite(watts) && watts >= 0.0
@@ -645,7 +658,9 @@ bool FITRawRecord::hasTelemetryPayload() const noexcept {
         || airPowerWatts
         || legSpringStiffnessKilonewtonsPerMeter
         || stepLengthMeters
-        || temperatureCelsius;
+        || temperatureCelsius
+        || strydTemperatureCelsius
+        || strydHumidityPercent;
 }
 
 bool FITRawEvent::isTimerStart() const noexcept {

@@ -53,6 +53,8 @@ struct FITRawRecord {
     std::optional<double> legSpringStiffnessKilonewtonsPerMeter;
     std::optional<double> stepLengthMeters;
     std::optional<int> temperatureCelsius;
+    std::optional<int> strydTemperatureCelsius;
+    std::optional<int> strydHumidityPercent;
 
     bool hasTelemetryPayload() const noexcept;
 };

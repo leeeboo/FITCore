@@ -2844,6 +2844,45 @@ void checkBytesLoadingContractsAndFileParity() {
 
 } // namespace
 
+void checkStrydWeatherSnapshotV7() {
+    constexpr uint64_t temp = RTO_VALID_STRYD_TEMPERATURE_CELSIUS;
+    constexpr uint64_t humidity = RTO_VALID_STRYD_HUMIDITY_PERCENT;
+    rto::tests::StrydFITOptions options;
+    options.weather = true;
+    options.values = {240, 0, 100, 120, 99};
+    for (bool known : {true, false}) {
+        options.knownApplication = known;
+        const auto bytes = rto::tests::strydFIT(options);
+        auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+        assert(session);
+        const auto mask = temp | humidity;
+        assert((rto_session_available_fields_v1(session) & mask) == (known ? mask : 0));
+        for (double time : {4.0, 0.0, 1.5, 2.0, 6.0, 8.0, 0.0}) {
+            RTOTelemetrySnapshotV6 prev{};
+            RTOTelemetrySnapshotV7 next{};
+            assert(rto_session_sample_v6(session, time, &prev, nullptr));
+            assert(rto_session_sample_v7(session, time, &next, nullptr));
+            assert(next.abi_version == 7 && next.struct_size == 208);
+            assert((next.valid_fields & ~mask) == prev.valid_fields);
+            assert(std::memcmp(reinterpret_cast<char *>(&prev) + 16,
+                reinterpret_cast<char *>(&next) + 16, sizeof(prev) - 16) == 0);
+            assert(next.temperature_celsius == 29);
+            if (!known || time == 4) {
+                assert(!(next.valid_fields & mask));
+            } else if (time == 6) {
+                assert((next.valid_fields & mask) == temp && next.stryd_temperature_celsius == -4);
+            } else if (time == 8) {
+                assert((next.valid_fields & mask) == humidity && next.stryd_humidity_percent == 75);
+            } else {
+                assert((next.valid_fields & mask) == mask);
+                assert(next.stryd_temperature_celsius == (time == 0 ? 26 : 0));
+                assert(next.stryd_humidity_percent == (time == 0 ? 100 : 0));
+            }
+        }
+        rto_session_release_v1(session);
+    }
+}
+
 void checkStrydPowerSnapshotV6() {
     const auto bytes = rto::tests::strydFIT();
     auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
@@ -2880,6 +2919,7 @@ int main(int argc, char *argv[]) {
     }
     if (argc != 1) return 2;
     checkStrydPowerSnapshotV6();
+    checkStrydWeatherSnapshotV7();
     checkBytesLoadingContractsAndFileParity();
     checkRunningDynamicsFixtureValues();
     checkRunningDynamicsInterpolation();

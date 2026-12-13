@@ -76,6 +76,7 @@ static_assert(sizeof(RTOTelemetrySnapshotV3) == 112, "Snapshot V3 ABI changed");
 static_assert(sizeof(RTOTelemetrySnapshotV4) == 184, "Snapshot V4 ABI changed");
 static_assert(sizeof(RTOTelemetrySnapshotV5) == 192, "Snapshot V5 ABI changed");
 static_assert(sizeof(RTOTelemetrySnapshotV6) == 200, "Snapshot V6 ABI changed");
+static_assert(sizeof(RTOTelemetrySnapshotV7) == 208, "Snapshot V7 ABI changed");
 
 struct Sample {
     double elapsedSeconds = 0.0;
@@ -109,6 +110,8 @@ struct Sample {
     std::optional<double> legSpringStiffnessKilonewtonsPerMeter;
     std::optional<double> stepLengthMeters;
     std::optional<int> temperatureCelsius;
+    std::optional<int> strydTemperatureCelsius;
+    std::optional<int> strydHumidityPercent;
     bool isLapDistanceAnchor = false;
     std::optional<int> weatherTemperatureCelsius;
     std::optional<int> weatherHumidityPercent;
@@ -432,6 +435,8 @@ Sample makeSample(const FITRawRecord &record, const TimerTimeline *timeline,
         record.legSpringStiffnessKilonewtonsPerMeter);
     sample.stepLengthMeters = finiteValue(record.stepLengthMeters);
     sample.temperatureCelsius = record.temperatureCelsius;
+    sample.strydTemperatureCelsius = record.strydTemperatureCelsius;
+    sample.strydHumidityPercent = record.strydHumidityPercent;
     return sample;
 }
 
@@ -450,6 +455,8 @@ void addAvailableFields(const Sample &sample, std::uint64_t &fields) noexcept {
     if (sample.timestampUnixSeconds) { fields |= RTO_VALID_TIMESTAMP_UNIX_SECONDS; }
     if (sample.totalCalories) { fields |= RTO_VALID_TOTAL_CALORIES; }
     if (sample.temperatureCelsius) { fields |= RTO_VALID_TEMPERATURE_CELSIUS; }
+    if (sample.strydTemperatureCelsius) { fields |= RTO_VALID_STRYD_TEMPERATURE_CELSIUS; }
+    if (sample.strydHumidityPercent) { fields |= RTO_VALID_STRYD_HUMIDITY_PERCENT; }
     if (sample.verticalOscillationCentimeters) { fields |= RTO_VALID_VERTICAL_OSCILLATION_CM; }
     if (sample.groundContactTimeMilliseconds) { fields |= RTO_VALID_GROUND_CONTACT_TIME_MS; }
     if (sample.groundContactTimePercent) { fields |= RTO_VALID_GROUND_CONTACT_TIME_PERCENT; }
@@ -1358,6 +1365,8 @@ struct ResolvedSample {
     std::optional<double> legSpringStiffnessKilonewtonsPerMeter;
     std::optional<double> stepLengthMeters;
     std::optional<int> temperatureCelsius;
+    std::optional<int> strydTemperatureCelsius;
+    std::optional<int> strydHumidityPercent;
     std::optional<int> weatherTemperatureCelsius;
     std::optional<int> weatherHumidityPercent;
     std::shared_ptr<const std::string> weatherSummary;
@@ -1463,6 +1472,11 @@ ResolvedSample resolveAt(const SessionData &data, double elapsedSeconds) {
         a->legSpringStiffnessKilonewtonsPerMeter, b->legSpringStiffnessKilonewtonsPerMeter, fraction);
     resolved.stepLengthMeters = interpolated(a->stepLengthMeters, b->stepLengthMeters, fraction);
     resolved.temperatureCelsius = nearest(a->temperatureCelsius, b->temperatureCelsius, fraction);
+    // Select both Stryd fields from one record. A missing value must remain
+    // absent so that clients can fall back independently on that frame.
+    const auto *weatherRecord = fraction < 0.5 ? a : b;
+    resolved.strydTemperatureCelsius = weatherRecord->strydTemperatureCelsius;
+    resolved.strydHumidityPercent = weatherRecord->strydHumidityPercent;
     resolved.weatherTemperatureCelsius = nearest(a->weatherTemperatureCelsius, b->weatherTemperatureCelsius, fraction);
     resolved.weatherHumidityPercent = nearest(a->weatherHumidityPercent, b->weatherHumidityPercent, fraction);
     resolved.weatherSummary = fraction < 0.5
@@ -1503,6 +1517,8 @@ Sample makeSample(const ResolvedSample &resolved) {
     sample.legSpringStiffnessKilonewtonsPerMeter = resolved.legSpringStiffnessKilonewtonsPerMeter;
     sample.stepLengthMeters = resolved.stepLengthMeters;
     sample.temperatureCelsius = resolved.temperatureCelsius;
+    sample.strydTemperatureCelsius = resolved.strydTemperatureCelsius;
+    sample.strydHumidityPercent = resolved.strydHumidityPercent;
     sample.weatherTemperatureCelsius = resolved.weatherTemperatureCelsius;
     sample.weatherHumidityPercent = resolved.weatherHumidityPercent;
     sample.weatherSummary = resolved.weatherSummary;
@@ -2849,7 +2865,8 @@ bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
     if constexpr (std::is_same_v<Snapshot, RTOTelemetrySnapshotV3>
         || std::is_same_v<Snapshot, RTOTelemetrySnapshotV4>
         || std::is_same_v<Snapshot, RTOTelemetrySnapshotV5>
-        || std::is_same_v<Snapshot, RTOTelemetrySnapshotV6>) {
+        || std::is_same_v<Snapshot, RTOTelemetrySnapshotV6>
+        || std::is_same_v<Snapshot, RTOTelemetrySnapshotV7>) {
         if (sample.temperatureCelsius) {
             outSnapshot->temperature_celsius = *sample.temperatureCelsius;
             validFields |= RTO_VALID_TEMPERATURE_CELSIUS;
@@ -2857,7 +2874,8 @@ bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
     }
     if constexpr (std::is_same_v<Snapshot, RTOTelemetrySnapshotV4>
         || std::is_same_v<Snapshot, RTOTelemetrySnapshotV5>
-        || std::is_same_v<Snapshot, RTOTelemetrySnapshotV6>) {
+        || std::is_same_v<Snapshot, RTOTelemetrySnapshotV6>
+        || std::is_same_v<Snapshot, RTOTelemetrySnapshotV7>) {
         if (sample.verticalOscillationCentimeters) { outSnapshot->vertical_oscillation_cm = *sample.verticalOscillationCentimeters; validFields |= RTO_VALID_VERTICAL_OSCILLATION_CM; }
         if (sample.groundContactTimeMilliseconds) { outSnapshot->ground_contact_time_ms = *sample.groundContactTimeMilliseconds; validFields |= RTO_VALID_GROUND_CONTACT_TIME_MS; }
         if (sample.groundContactTimePercent) { outSnapshot->ground_contact_time_percent = *sample.groundContactTimePercent; validFields |= RTO_VALID_GROUND_CONTACT_TIME_PERCENT; }
@@ -2870,16 +2888,28 @@ bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
         if (sample.legSpringStiffnessKilonewtonsPerMeter) { outSnapshot->leg_spring_stiffness_kn_per_m = *sample.legSpringStiffnessKilonewtonsPerMeter; validFields |= RTO_VALID_LEG_SPRING_STIFFNESS_KN_PER_M; }
     }
     if constexpr (std::is_same_v<Snapshot, RTOTelemetrySnapshotV5>
-        || std::is_same_v<Snapshot, RTOTelemetrySnapshotV6>) {
+        || std::is_same_v<Snapshot, RTOTelemetrySnapshotV6>
+        || std::is_same_v<Snapshot, RTOTelemetrySnapshotV7>) {
         if (sample.stepLengthMeters) {
             outSnapshot->step_length_m = *sample.stepLengthMeters;
             validFields |= RTO_VALID_STEP_LENGTH_M;
         }
     }
-    if constexpr (std::is_same_v<Snapshot, RTOTelemetrySnapshotV6>) {
+    if constexpr (std::is_same_v<Snapshot, RTOTelemetrySnapshotV6>
+        || std::is_same_v<Snapshot, RTOTelemetrySnapshotV7>) {
         if (sample.strydPowerWatts) {
             outSnapshot->stryd_power_watts = *sample.strydPowerWatts;
             validFields |= RTO_VALID_STRYD_POWER_WATTS;
+        }
+    }
+    if constexpr (std::is_same_v<Snapshot, RTOTelemetrySnapshotV7>) {
+        if (sample.strydTemperatureCelsius) {
+            outSnapshot->stryd_temperature_celsius = *sample.strydTemperatureCelsius;
+            validFields |= RTO_VALID_STRYD_TEMPERATURE_CELSIUS;
+        }
+        if (sample.strydHumidityPercent) {
+            outSnapshot->stryd_humidity_percent = *sample.strydHumidityPercent;
+            validFields |= RTO_VALID_STRYD_HUMIDITY_PERCENT;
         }
     }
     outSnapshot->valid_fields = validFields;
@@ -2990,6 +3020,12 @@ bool rto_session_sample_v6(const RTOTelemetrySession *session, double elapsedSec
                            RTOTelemetrySnapshotV6 *outSnapshot, RTOCoreErrorV1 *outError) {
     return sampleSnapshot(session, elapsedSeconds, outSnapshot, outError,
         RTO_CORE_SNAPSHOT_ABI_VERSION_V6);
+}
+
+bool rto_session_sample_v7(const RTOTelemetrySession *session, double elapsedSeconds,
+                           RTOTelemetrySnapshotV7 *outSnapshot, RTOCoreErrorV1 *outError) {
+    return sampleSnapshot(session, elapsedSeconds, outSnapshot, outError,
+        RTO_CORE_SNAPSHOT_ABI_VERSION_V7);
 }
 
 size_t rto_session_route_point_count_v1(const RTOTelemetrySession *session) {
@@ -3234,6 +3270,7 @@ bool sameSample(const Sample &a, const Sample &b) noexcept {
         a.groundContactTimePercent, a.groundContactTimeBalancePercent, a.verticalRatioPercent,
         a.respirationRateBreathsPerMinute, a.stepSpeedLossPercent, a.formPowerWatts, a.airPowerWatts,
         a.legSpringStiffnessKilonewtonsPerMeter, a.stepLengthMeters, a.temperatureCelsius,
+        a.strydTemperatureCelsius, a.strydHumidityPercent,
         a.weatherTemperatureCelsius, a.weatherHumidityPercent)
         == std::tie(b.elapsedSeconds, b.isRecordingGap, b.hasSyntheticDistance,
         b.startupGroundContactTimeRampTarget, b.timestampUnixSeconds, b.latitude, b.longitude,
@@ -3243,6 +3280,7 @@ bool sameSample(const Sample &a, const Sample &b) noexcept {
         b.groundContactTimePercent, b.groundContactTimeBalancePercent, b.verticalRatioPercent,
         b.respirationRateBreathsPerMinute, b.stepSpeedLossPercent, b.formPowerWatts, b.airPowerWatts,
         b.legSpringStiffnessKilonewtonsPerMeter, b.stepLengthMeters, b.temperatureCelsius,
+        b.strydTemperatureCelsius, b.strydHumidityPercent,
         b.weatherTemperatureCelsius, b.weatherHumidityPercent);
 }
 
