@@ -18,6 +18,7 @@ struct StrydFITOptions {
     bool nativePower = true;
     bool companions = false;
     bool weather = false;
+    bool watchWeather = false;
     bool bigEndian = false;
     bool floatPower = false;
     std::uint8_t powerDataIndex = 1;
@@ -102,6 +103,21 @@ inline std::vector<std::uint8_t> strydFIT(const StrydFITOptions &options = {}) {
             constexpr std::uint8_t temperature[] = {26, 0, 127, 252, 127};
             data.insert(data.end(), {humidity[index % 5], temperature[index % 5], 73});
         }
+    }
+    if (options.watchWeather) {
+        data.insert(data.end(), {0x44, 0, 0, 128, 0, 4,
+            253, 4, 0x86, 0, 1, 0, 1, 1, 1, 7, 1, 2});
+        const auto weather = [&](int time, std::uint8_t report, std::uint8_t t, std::uint8_t rh) {
+            data.push_back(4);
+            integer(data, time, 4);
+            data.insert(data.end(), {report, t, rh});
+        };
+        weather(1008, 0, 127, 82);
+        weather(1004, 1, 45, 99); // Hourly forecast.
+        weather(1004, 2, 43, 98); // Daily forecast.
+        weather(1004, 0, 254, 101);
+        weather(1002, 0, 127, 255);
+        weather(1000, 0, 0, 0);
     }
     Bytes file{14, 0x20, 0, 0};
     integer(file, static_cast<std::uint32_t>(data.size()), 4);

@@ -137,6 +137,8 @@ struct TimerPause {
 };
 
 struct SessionData {
+    rto::fit::FITWeatherReadings weatherTemperatures;
+    rto::fit::FITWeatherReadings weatherHumidities;
     std::optional<std::int32_t> fileUTCOffsetSeconds;
     std::vector<Sample> samples;
     std::vector<RTORoutePointV1> routePoints;
@@ -1145,6 +1147,12 @@ SessionData makeSessionData(FITParseResult result) {
     }
     SessionData data;
     data.fileUTCOffsetSeconds = result.fileUTCOffsetSeconds;
+    data.weatherTemperatures = std::move(result.weatherTemperatures);
+    data.weatherHumidities = std::move(result.weatherHumidities);
+    for (auto *readings : {&data.weatherTemperatures, &data.weatherHumidities}) {
+        std::stable_sort(readings->begin(), readings->end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+    }
     data.samples.reserve(records.size() + result.laps.size());
     for (const FITRawRecord &record : records) {
         data.samples.push_back(makeSample(record, &timeline, 0.0, cadenceIsRPM(record)));
@@ -2588,6 +2596,8 @@ void rebuildSessionViews(SessionData &data) {
     data.routePoints.clear();
     data.altitudePoints.clear();
     data.availableFields = RTO_VALID_ELAPSED_SECONDS;
+    if (!data.weatherTemperatures.empty()) data.availableFields |= RTO_VALID_TEMPERATURE_CELSIUS;
+    if (!data.weatherHumidities.empty()) data.availableFields |= RTO_VALID_FIT_HUMIDITY_PERCENT;
     if (data.samples.empty()) {
         data.durationSeconds = 0.0;
         data.wallDurationSeconds = 0.0;
@@ -3050,6 +3060,30 @@ double rto_session_wall_duration_v1(const RTOTelemetrySession *session) {
     return session ? session->data.wallDurationSeconds : 0.0;
 }
 
+uint64_t rto_session_fit_weather_v1(const RTOTelemetrySession *session, double timestamp,
+                                     int32_t *temperature, int32_t *humidity) {
+    if (temperature) *temperature = 0;
+    if (humidity) *humidity = 0;
+    if (!session || !std::isfinite(timestamp)) return 0;
+    const double time = timestamp - kFITUnixEpochOffsetSeconds;
+    // Same six-hour limit as the host weather timeline. Resolve the two
+    // fields independently: a temperature-only report must not erase humidity.
+    const auto read = [time](const auto &readings, int32_t *out) {
+        if (readings.empty()) return false;
+        auto it = std::upper_bound(readings.begin(), readings.end(), time,
+            [](double t, const auto &point) { return t < point.first; });
+        if (it != readings.begin() && (it == readings.end()
+            || time - (it - 1)->first <= it->first - time)) --it;
+        if (std::abs(time - it->first) > 6 * 3600) return false;
+        if (out) *out = it->second;
+        return true;
+    };
+    std::uint64_t flags = 0;
+    if (read(session->data.weatherTemperatures, temperature)) flags |= RTO_VALID_TEMPERATURE_CELSIUS;
+    if (read(session->data.weatherHumidities, humidity)) flags |= RTO_VALID_FIT_HUMIDITY_PERCENT;
+    return flags;
+}
+
 bool rto_session_file_utc_offset_v1(const RTOTelemetrySession *session,
                                     int32_t *outOffsetSeconds) {
     if (outOffsetSeconds) *outOffsetSeconds = 0;
@@ -3500,7 +3534,8 @@ bool rto_series_equal_v1(const RTOTelemetrySession *lhs, const RTOTelemetrySessi
     if (!lhs || !rhs) return lhs == rhs;
     const auto &a = lhs->data;
     const auto &b = rhs->data;
-    if (a.fileUTCOffsetSeconds != b.fileUTCOffsetSeconds || a.samples.size() != b.samples.size()
+    if (a.weatherTemperatures != b.weatherTemperatures || a.weatherHumidities != b.weatherHumidities
+        || a.fileUTCOffsetSeconds != b.fileUTCOffsetSeconds || a.samples.size() != b.samples.size()
         || a.caloriePoints.size() != b.caloriePoints.size() || a.timerPauses != b.timerPauses) return false;
     for (std::size_t index = 0; index < a.samples.size(); ++index)
         if (!sameSample(a.samples[index], b.samples[index])) return false;
@@ -3528,6 +3563,8 @@ RTOTelemetrySession *rto_series_trim_v1(const RTOTelemetrySession *session,
         const auto ascentOffset = first.totalAscentMeters;
         SessionData result;
         result.fileUTCOffsetSeconds = source.fileUTCOffsetSeconds;
+        result.weatherTemperatures = source.weatherTemperatures;
+        result.weatherHumidities = source.weatherHumidities;
         for (const TimerPause &pause : source.timerPauses) {
             if (pause.activeElapsedSeconds >= start && pause.activeElapsedSeconds <= end) {
                 result.timerPauses.push_back({

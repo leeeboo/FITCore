@@ -348,6 +348,13 @@ RTO_CORE_EXPORT double rto_session_duration_v1(
  * Query once when acquiring a FIT, never per frame. */
 RTO_CORE_EXPORT uint64_t rto_session_available_fields_v1(
     const RTOTelemetrySession *session);
+/* Sparse, current FIT weather_conditions at an absolute timestamp. The returned
+ * mask uses RTO_VALID_TEMPERATURE_CELSIUS and RTO_VALID_FIT_HUMIDITY_PERCENT.
+ * A missing reading clears its bit. V1-V7 snapshot layouts stay frozen. */
+#define RTO_VALID_FIT_HUMIDITY_PERCENT (UINT64_C(1) << 30)
+RTO_CORE_EXPORT uint64_t rto_session_fit_weather_v1(
+    const RTOTelemetrySession *session, double timestamp_unix_seconds,
+    int32_t *out_temperature_celsius, int32_t *out_humidity_percent);
 RTO_CORE_EXPORT bool rto_session_sample_v1(
     const RTOTelemetrySession *session,
     double elapsed_seconds,

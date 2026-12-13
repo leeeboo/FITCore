@@ -2844,6 +2844,27 @@ void checkBytesLoadingContractsAndFileParity() {
 
 } // namespace
 
+void checkFitWeatherReports() {
+    rto::tests::StrydFITOptions options;
+    options.watchWeather = true;
+    auto bytes = rto::tests::strydFIT(options);
+    auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+    assert(session);
+    constexpr double start = 631066600;
+    constexpr uint64_t mask = RTO_VALID_TEMPERATURE_CELSIUS | RTO_VALID_FIT_HUMIDITY_PERCENT;
+    assert((rto_session_available_fields_v1(session) & mask) == mask);
+    int32_t t = 42, h = 42;
+    assert(rto_session_fit_weather_v1(session, start + 6, &t, &h) == mask && t == -2 && h == 82);
+    assert(rto_session_fit_weather_v1(session, start + 4, &t, &h) == mask && t == -2 && h == 0);
+    assert(rto_session_fit_weather_v1(session, start, &t, &h) == mask && t == 0 && h == 0);
+    assert(rto_session_fit_weather_v1(session, start + 21608, &t, &h) == RTO_VALID_FIT_HUMIDITY_PERCENT);
+    assert(t == 0 && h == 82);
+    assert(!rto_session_fit_weather_v1(session, start + 21609, &t, &h) && !t && !h);
+    assert(!rto_session_fit_weather_v1(session, std::numeric_limits<double>::quiet_NaN(), &t, &h));
+    assert(!rto_session_fit_weather_v1(nullptr, start, nullptr, nullptr));
+    rto_session_release_v1(session);
+}
+
 void checkStrydWeatherSnapshotV7() {
     constexpr uint64_t temp = RTO_VALID_STRYD_TEMPERATURE_CELSIUS;
     constexpr uint64_t humidity = RTO_VALID_STRYD_HUMIDITY_PERCENT;
@@ -2920,6 +2941,7 @@ int main(int argc, char *argv[]) {
     if (argc != 1) return 2;
     checkStrydPowerSnapshotV6();
     checkStrydWeatherSnapshotV7();
+    checkFitWeatherReports();
     checkBytesLoadingContractsAndFileParity();
     checkRunningDynamicsFixtureValues();
     checkRunningDynamicsInterpolation();

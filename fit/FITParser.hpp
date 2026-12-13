@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace rto::fit {
@@ -87,6 +88,9 @@ struct FITRawLap {
     std::optional<int> totalCalories;
 };
 
+// Sparse FIT weather_conditions observations, keyed by FIT time.
+using FITWeatherReadings = std::vector<std::pair<std::uint32_t, int>>;
+
 struct FITParseResult {
     std::optional<std::int32_t> fileUTCOffsetSeconds;
     std::vector<FITRawRecord> records;
@@ -94,6 +98,8 @@ struct FITParseResult {
     std::vector<FITRawSession> sessions;
     std::vector<FITRawLap> laps;
     bool hasCorosFileID = false;
+    FITWeatherReadings weatherTemperatures;
+    FITWeatherReadings weatherHumidities;
 };
 
 struct FITParserOptions {

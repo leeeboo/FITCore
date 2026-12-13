@@ -21,6 +21,7 @@ constexpr std::uint16_t kEventMessage = 21;
 constexpr std::uint16_t kRecordMessage = 20;
 constexpr std::uint16_t kSessionMessage = 18;
 constexpr std::uint16_t kLapMessage = 19;
+constexpr std::uint16_t kWeatherConditionsMessage = 128;
 constexpr std::uint16_t kDeveloperFieldDescriptionMessage = 206;
 constexpr std::uint16_t kDeveloperDataIDMessage = 207;
 
@@ -70,6 +71,9 @@ struct ParsedMessage {
     std::optional<std::int32_t> deviceUTCOffsetSeconds;
     std::optional<std::uint16_t> fileManufacturer;
     FITRawRecord record;
+    bool currentWeather = true;
+    std::optional<std::uint32_t> observedAt;
+    std::optional<int> humidityPercent;
     FITRawEvent event;
     FITRawSession session;
     FITRawLap lap;
@@ -389,6 +393,15 @@ ParsedMessage parseDataMessage(
                 parsed.fileManufacturer = exactInteger<std::uint16_t>(*value, fieldOffset);
             }
             break;
+        case kWeatherConditionsMessage:
+            if (field.number == 0) parsed.currentWeather = *value == 0;
+            if (field.number == 1 && field.baseType == 1 && bytes.size == 1)
+                parsed.record.temperatureCelsius = static_cast<int>(*value);
+            if (field.number == 7 && field.baseType == 2 && bytes.size == 1 && *value <= 100)
+                parsed.humidityPercent = static_cast<int>(*value);
+            if (field.number == 9 && field.baseType == 0x86 && bytes.size == 4)
+                parsed.observedAt = static_cast<std::uint32_t>(*value);
+            break;
         case kRecordMessage:
             switch (field.number) {
             case 0:
@@ -611,6 +624,15 @@ void appendMessage(
     case kFileIDMessage:
         result.hasCorosFileID = result.hasCorosFileID || parsed.fileManufacturer == kCorosManufacturerID;
         break;
+    case kWeatherConditionsMessage: {
+        const auto time = parsed.timestamp ? parsed.timestamp : parsed.observedAt;
+        if (!parsed.currentWeather || !time) break;
+        if (parsed.record.temperatureCelsius)
+            result.weatherTemperatures.emplace_back(*time, *parsed.record.temperatureCelsius);
+        if (parsed.humidityPercent)
+            result.weatherHumidities.emplace_back(*time, *parsed.humidityPercent);
+        break;
+    }
     case kRecordMessage:
         if (parsed.record.hasTelemetryPayload()) {
             result.records.push_back(parsed.record);
