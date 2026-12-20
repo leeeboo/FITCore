@@ -1,6 +1,6 @@
 # FITCore
 
-FITCore 是一个采用 [MIT 许可](LICENSE) 的 C++17 库，负责 FIT 解码、标准化、暂停处理、距离与配速修正和按时间采样。
+FITCore 是一个采用 [MITNC-1.0 许可](https://github.com/the-shop/mitnc/blob/main/LICENSE) 的 C++17 库，负责 FIT 解码、标准化、暂停处理、距离与配速修正和按时间采样。
 CMake 和 SwiftPM 编译同一份实现。库可单独检出，不需要插件 SDK 或其他产品仓库。
 
 ## 构建和测试
@@ -55,7 +55,7 @@ func sample(path: String, at seconds: Double) -> RTOTelemetrySnapshotV6? {
 
 ## 来源和授权
 
-本仓库的代码、测试和构建文件按 [MIT 许可](LICENSE) 开源，可商用、修改和再分发，请保留版权及许可声明。
+本仓库的代码、测试和构建文件按 [MITNC-1.0 许可](https://github.com/the-shop/mitnc/blob/main/LICENSE) 开源，可商用、修改和再分发，请保留版权及许可声明。
 [NOTICE](NOTICE) 记录了代码来源和历史授权。原产品的插件、应用、界面和品牌不在本次授权范围内。
 
 提交测试时请用合成数据，不要上传真实运动文件、轨迹、设备标识或个人信息。
