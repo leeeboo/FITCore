@@ -397,6 +397,12 @@ RTO_CORE_EXPORT bool rto_session_sample_v7(
     RTOTelemetrySnapshotV7 *out_snapshot,
     RTOCoreErrorV1 *out_error);
 
+/* Same V7 layout. Both times are relative to activity start, before clip
+ * trimming. The wall clock selects the side of a collapsed timer pause. */
+RTO_CORE_EXPORT bool rto_session_sample_mapped_v7(
+    const RTOTelemetrySession *session, double active_seconds, double wall_seconds,
+    RTOTelemetrySnapshotV7 *out_snapshot, RTOCoreErrorV1 *out_error);
+
 /* Route points contain only samples whose latitude and longitude are both
  * valid and finite, in non-decreasing elapsed order. Copy once when a session
  * is acquired; do not call per frame. */

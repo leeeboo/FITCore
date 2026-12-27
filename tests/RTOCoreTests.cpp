@@ -1590,6 +1590,84 @@ void checkRecordingGapValidity() {
     }
 }
 
+// The same active second occurs before and after a pause. Check the wall
+// side in both directions, including an actual sample exactly at restart.
+void checkDirectionalSensorReadings() {
+    const std::vector<FITFieldDefinition> fields = {
+        {253,4,6}, {0,4,0x85}, {1,4,0x85}, {2,2,4}, {3,1,2}, {4,1,2},
+        {5,4,6}, {6,4,6}, {7,2,4}, {13,1,1}};
+    const auto sample = [](auto *session, double active, double wall) {
+        RTOTelemetrySnapshotV7 out{};
+        assert(rto_session_sample_mapped_v7(session, active, wall, &out, nullptr));
+        return out;
+    };
+    for (unsigned lead : {0U, 1U, 5U}) for (unsigned delay : {0U, 1U, 2U}) {
+        std::vector<std::uint8_t> d;
+        appendRecordDefinition(d, fields);
+        appendPauseEventDefinition(d);
+        appendTimerEvent(d, 1000, 0);
+        appendTimerEvent(d, 1030, 1);
+        appendTimerEvent(d, 1090, 0);
+        for (unsigned t = 0; t <= 120; ++t) {
+            if (t > 30 - lead && t < 90 + delay) continue;
+            bool left = t <= 30;
+            appendSparseFullRecord(d, 1000+t, left ? 1000000 : 8000000, 1200000, 3000,
+                left ? 162 : 102, 80, (left ? t : t-60)*300, 3000, left ? 310 : 55, 20);
+        }
+        auto bytes = makeFIT(d);
+        auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+        assert(session);
+        for (int f = 2700 + 30 * static_cast<int>(delay); f >= 900; --f) {
+            const double wall = f / 30.0;
+            const auto out = sample(session, std::max(30.0,wall-60.0), wall);
+            const bool before = wall < 90+delay;
+            assert(out.heart_rate_bpm == (before ? 162 : 102));
+            assert(out.power_watts == (before ? 310 : 55));
+            assert((out.valid_fields & RTO_VALID_LATITUDE) && (out.latitude < 0.25) == before);
+        }
+        rto_session_release_v1(session);
+    }
+    for (unsigned gap : {1U,5U,29U,30U,31U}) {
+        std::vector<std::uint8_t> d;
+        appendRecordDefinition(d, fields);
+        for (unsigned t = 0; t <= 61 + gap; ++t) {
+            if (t > 60 && t < 60 + gap) continue;
+            const bool absent = t == 60;
+            appendSparseFullRecord(d,1000+t,absent ? INT32_MAX : 100000,100000,3000,
+                absent ? 255 : 181,80,t*300,3000,absent ? UINT16_MAX : 371,20);
+        }
+        auto bytes = makeFIT(d);
+        auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+        assert(session);
+        for (double t : {60.0, 60.5, 59.99, 60.0+gap}) {
+            const auto out = sample(session,t,t);
+            constexpr auto sensors = RTO_VALID_LATITUDE | RTO_VALID_LONGITUDE
+                | RTO_VALID_HEART_RATE_BPM | RTO_VALID_POWER_WATTS;
+            assert((out.valid_fields & sensors) == ((t < 60 || t >= 60+gap) ? sensors : 0));
+        }
+        rto_session_release_v1(session);
+    }
+    for (unsigned idle : {20U,40U,50U,51U}) for (bool noGPS : {false,true}) {
+        std::vector<std::uint8_t> d;
+        appendRecordDefinition(d,fields);
+        for (unsigned t=0; t<=100; ++t) {
+            const bool rest = t > 100-idle;
+            appendSparseFullRecord(d,1000+t,rest && noGPS ? INT32_MAX : 100000,100000,3000,
+                rest ? 152 : 159,rest && !noGPS ? 255 : 80,std::min(t,100-idle)*300,
+                rest ? 0 : 3000,rest ? 0 : 350,20);
+        }
+        auto bytes = makeFIT(d);
+        auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+        assert(session && rto_session_duration_v1(session) == 100);
+        for (double t : {95., 100.}) {
+            const auto out = sample(session,t,t);
+            assert((out.valid_fields & RTO_VALID_POWER_WATTS) && out.power_watts == 0);
+            assert(out.heart_rate_bpm == 152);
+        }
+        rto_session_release_v1(session);
+    }
+}
+
 void checkSparseFieldValidityAndInterpolation() {
     TemporaryFIT file(makeSparseFieldsFIT(), "rto-core-bridge-windows-sparse.fit");
     RTOCoreErrorV1 error{};
@@ -1631,24 +1709,19 @@ void checkSparseFieldValidityAndInterpolation() {
     assert((missing.valid_fields & RTO_VALID_CADENCE_SPM) != 0);
     assert(missing.distance_m == 5.0);
     assert(std::abs(missing.speed_mps - 2.886219214) < 0.000001);
-    assert((missing.valid_fields & (RTO_VALID_SPEED_MPS | RTO_VALID_DISTANCE_M
-        | RTO_VALID_LATITUDE | RTO_VALID_LONGITUDE | RTO_VALID_ALTITUDE_M
-        | RTO_VALID_HEART_RATE_BPM | RTO_VALID_POWER_WATTS)) ==
-        (RTO_VALID_SPEED_MPS | RTO_VALID_DISTANCE_M | RTO_VALID_LATITUDE
-        | RTO_VALID_LONGITUDE | RTO_VALID_ALTITUDE_M | RTO_VALID_HEART_RATE_BPM | RTO_VALID_POWER_WATTS));
+    const auto missingSensors = RTO_VALID_LATITUDE | RTO_VALID_LONGITUDE | RTO_VALID_ALTITUDE_M
+        | RTO_VALID_HEART_RATE_BPM | RTO_VALID_POWER_WATTS;
+    assert((missing.valid_fields & missingSensors) == 0);
+    assert((missing.valid_fields & (RTO_VALID_SPEED_MPS | RTO_VALID_DISTANCE_M)) ==
+        (RTO_VALID_SPEED_MPS | RTO_VALID_DISTANCE_M));
 
     RTOTelemetrySnapshotV5 interpolated{};
     assert(rto_session_sample_v5(session, 3.0, &interpolated, &error));
-    assert(interpolated.altitude_m == 10.0 && interpolated.distance_m == 7.5);
-    assert(std::abs(interpolated.speed_mps - 3.754829928) < 0.000001 && interpolated.heart_rate_bpm == 100);
-    assert((interpolated.valid_fields & RTO_VALID_ALTITUDE_M) != 0);
-    assert((interpolated.valid_fields & RTO_VALID_DISTANCE_M) != 0);
-    assert((interpolated.valid_fields & RTO_VALID_SPEED_MPS) != 0);
-    assert((interpolated.valid_fields & RTO_VALID_HEART_RATE_BPM) != 0);
+    assert(interpolated.distance_m == 7.5);
+    assert(std::abs(interpolated.speed_mps - 3.754829928) < 0.000001);
     assert(interpolated.cadence_spm == 150);
     assert((interpolated.valid_fields & RTO_VALID_CADENCE_SPM) != 0);
-    assert((interpolated.valid_fields & RTO_VALID_LATITUDE) != 0);
-    assert((interpolated.valid_fields & RTO_VALID_LONGITUDE) != 0);
+    assert((interpolated.valid_fields & missingSensors) == 0);
     rto_session_release_v1(session);
 }
 
@@ -2201,10 +2274,10 @@ void checkStartupGroundContactTime() {
                 if (elapsed <= 13) assert(sample.ground_contact_time_ms == (elapsed == 13 ? 81 : 300));
             } else if (elapsed == 1) {
                 assert(sample.ground_contact_time_ms == 0);
-                if (bool(sample.valid_fields & RTO_VALID_GROUND_CONTACT_TIME_MS) != (variation == "zero" || variation == "sparse")) {
+                if (bool(sample.valid_fields & RTO_VALID_GROUND_CONTACT_TIME_MS) != (variation == "zero")) {
                     std::fprintf(stderr, "Unexpected startup GCT validity: %s\n", variation.c_str());
                 }
-                assert(bool(sample.valid_fields & RTO_VALID_GROUND_CONTACT_TIME_MS) == (variation == "zero" || variation == "sparse"));
+                assert(bool(sample.valid_fields & RTO_VALID_GROUND_CONTACT_TIME_MS) == (variation == "zero"));
             } else if (elapsed == 13 && (variation == "long-contact" || variation == "speed-change" || variation == "cadence-change")) {
                 assert(sample.ground_contact_time_ms == (variation == "long-contact" ? 300 : 81));
             }
@@ -2610,7 +2683,7 @@ void checkSeriesParityRegressions() {
     }
     for (bool moving : {false, true}) {
         auto *session = open(makeMissingPositionTailFIT(moving));
-        assert(rto_session_duration_v1(session) == (moving ? 3 : 2));
+        assert(rto_session_duration_v1(session) == 3);
         rto_session_release_v1(session);
     }
     for (const std::string variation : {"", "gap", "mismatch", "earlier-stop"}) {
@@ -3005,6 +3078,7 @@ int main(int argc, char *argv[]) {
     checkLapDistanceAnchors();
     checkConservativeRunningDeceleration();
     checkSparseFieldValidityAndInterpolation();
+    checkDirectionalSensorReadings();
     checkRecordingGapValidity();
     checkLongTimerPauseIsNotRecordingGap();
     checkFractionalCadenceParity();

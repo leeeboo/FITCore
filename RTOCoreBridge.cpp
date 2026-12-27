@@ -136,7 +136,19 @@ struct TimerPause {
     }
 };
 
+// The timer clock collapses an entire pause to one active timestamp.
+// Preserve its two sides before resampling discards the duplicate records.
+struct PauseSensors {
+    double active;
+    double resumeWall;
+    std::size_t held;
+    std::size_t resumed;
+    double nextReading;
+};
+
 struct SessionData {
+    std::vector<PauseSensors> pauseSensors;
+    std::vector<Sample> boundaryReadings;
     rto::fit::FITWeatherReadings weatherTemperatures;
     rto::fit::FITWeatherReadings weatherHumidities;
     std::optional<std::int32_t> fileUTCOffsetSeconds;
@@ -1171,6 +1183,33 @@ SessionData makeSessionData(FITParseResult result) {
         if (last != data.samples.rend()) lastRecordedUnixSeconds = last->timestampUnixSeconds;
     }
     data.timerPauses = timeline.pausesThrough(lastRecordTimestamp, lastRecordedUnixSeconds);
+    // Record indices increase monotonically, even across multiple stops with
+    // no intervening sample. Never copy an entire activity for each stop.
+    if (!data.timerPauses.empty()) {
+        constexpr auto missing = std::numeric_limits<std::size_t>::max();
+        const double start = kFITUnixEpochOffsetSeconds + timeline.activityStartTimestamp();
+        std::size_t next = 0, saved = missing;
+        const auto save = [&](std::size_t index) {
+            if (index != saved) {
+                data.boundaryReadings.push_back(data.samples[index]);
+                saved = index;
+            }
+            return data.boundaryReadings.size() - 1;
+        };
+        for (const auto &pause : data.timerPauses) {
+            while (next < data.samples.size() && *data.samples[next].timestampUnixSeconds <= pause.stopUnixSeconds) ++next;
+            const auto held = next ? save(next - 1) : missing;
+            while (next < data.samples.size() && *data.samples[next].timestampUnixSeconds < pause.endUnixSeconds) ++next;
+            const bool exact = !pause.isTerminal && next < data.samples.size()
+                && *data.samples[next].timestampUnixSeconds == pause.endUnixSeconds;
+            const auto resumed = exact ? save(next) : missing;
+            const auto following = next + (exact ? 1 : 0);
+            const double after = following < data.samples.size()
+                ? data.samples[following].elapsedSeconds : pause.activeElapsedSeconds + 1.0;
+            data.pauseSensors.push_back({pause.activeElapsedSeconds, pause.endUnixSeconds - start,
+                held, resumed, after});
+        }
+    }
     if (*records.front().timestamp > timeline.activityStartTimestamp()
         && data.samples.front().elapsedSeconds > 0.0) {
         Sample start = data.samples.front();
@@ -1273,7 +1312,8 @@ SessionData makeSessionData(FITParseResult result) {
 template <typename T>
 std::optional<T> nearest(const std::optional<T> &a, const std::optional<T> &b,
                          double fraction) noexcept {
-    return fraction < 0.5 ? (a ? a : b) : (b ? b : a);
+    // A missing left observation cannot borrow the next measurement.
+    return fraction >= 1.0 || (fraction >= 0.5 && a && b) ? b : a;
 }
 
 std::optional<double> interpolated(const std::optional<double> &a,
@@ -1283,7 +1323,7 @@ std::optional<double> interpolated(const std::optional<double> &a,
         const double value = *a + ((*b - *a) * fraction);
         return finite(value) ? std::optional<double>(value) : std::nullopt;
     }
-    return a ? a : b;
+    return fraction >= 1.0 ? b : a;
 }
 
 int roundedCadence(double value) noexcept {
@@ -1380,7 +1420,67 @@ struct ResolvedSample {
     std::shared_ptr<const std::string> weatherSummary;
 };
 
-ResolvedSample resolveAt(const SessionData &data, double elapsedSeconds) {
+// Use measured channels on the appropriate side, without changing the
+// continuous distance/altitude anchors or the timestamp used for wall mapping.
+void applyPauseSensors(const SessionData &data, ResolvedSample &out, std::optional<double> wall) {
+    if (data.pauseSensors.empty()) return;
+    const auto next = std::lower_bound(data.pauseSensors.begin(), data.pauseSensors.end(), out.elapsedSeconds,
+        [](const PauseSensors &p, double t) { return p.active < t; });
+    const auto &readings = data.boundaryReadings;
+    const Sample *record = nullptr;
+    const Sample missing{};
+    if (next != data.pauseSensors.end() &&
+        (next->held >= readings.size() || out.elapsedSeconds > readings[next->held].elapsedSeconds
+         || out.elapsedSeconds == next->active)) {
+        if (next->active == out.elapsedSeconds && wall && *wall >= next->resumeWall && next->resumed < readings.size()) {
+            record = &readings[next->resumed];
+        } else if (next->held < readings.size() &&
+                   out.elapsedSeconds - readings[next->held].elapsedSeconds <= kMaximumInterpolationGap) {
+            record = &readings[next->held];
+        } else {
+            record = &missing; // No usable observation on this side of the stop.
+        }
+    }
+    if (!record && next != data.pauseSensors.begin()) {
+        const auto &last = *(next - 1);
+        if (out.elapsedSeconds < last.nextReading) {
+            const auto idx = last.resumed < readings.size() ? last.resumed : last.held;
+            if (idx < readings.size() && out.elapsedSeconds - readings[idx].elapsedSeconds <= kMaximumInterpolationGap)
+                record = &readings[idx];
+            else
+                record = &missing;
+        }
+    }
+    if (!record) return;
+    out.latitude = record->latitude;
+    out.longitude = record->longitude;
+    out.heartRate = record->heartRate;
+    out.cadence = record->cadence;
+    out.cadenceIsRPM = record->cadenceIsRPM;
+    out.speedMetersPerSecond = record->speedMetersPerSecond;
+    out.powerWatts = record->powerWatts;
+    out.strydPowerWatts = record->strydPowerWatts;
+    out.verticalOscillationCentimeters = record->verticalOscillationCentimeters;
+    out.groundContactTimeMilliseconds = record->groundContactTimeMilliseconds;
+    out.groundContactTimePercent = record->groundContactTimePercent;
+    out.groundContactTimeBalancePercent = record->groundContactTimeBalancePercent;
+    out.verticalRatioPercent = record->verticalRatioPercent;
+    out.respirationRateBreathsPerMinute = record->respirationRateBreathsPerMinute;
+    out.stepSpeedLossPercent = record->stepSpeedLossPercent;
+    out.formPowerWatts = record->formPowerWatts;
+    out.airPowerWatts = record->airPowerWatts;
+    out.legSpringStiffnessKilonewtonsPerMeter = record->legSpringStiffnessKilonewtonsPerMeter;
+    out.stepLengthMeters = record->stepLengthMeters;
+    out.temperatureCelsius = record->temperatureCelsius;
+    out.strydTemperatureCelsius = record->strydTemperatureCelsius;
+    out.strydHumidityPercent = record->strydHumidityPercent;
+    out.weatherTemperatureCelsius = record->weatherTemperatureCelsius;
+    out.weatherHumidityPercent = record->weatherHumidityPercent;
+    out.weatherSummary = record->weatherSummary;
+}
+
+ResolvedSample resolveAt(const SessionData &data, double elapsedSeconds,
+                         std::optional<double> wall = std::nullopt) {
     const auto upper = std::upper_bound(data.samples.begin(), data.samples.end(), elapsedSeconds,
         [](double elapsed, const Sample &sample) { return elapsed < sample.elapsedSeconds; });
     const Sample *a = nullptr;
@@ -1425,7 +1525,7 @@ ResolvedSample resolveAt(const SessionData &data, double elapsedSeconds) {
     } else if (validPosition(*a)) {
         resolved.latitude = a->latitude;
         resolved.longitude = a->longitude;
-    } else if (validPosition(*b)) {
+    } else if (fraction >= 1.0 && validPosition(*b)) {
         resolved.latitude = b->latitude;
         resolved.longitude = b->longitude;
     }
@@ -1490,6 +1590,7 @@ ResolvedSample resolveAt(const SessionData &data, double elapsedSeconds) {
     resolved.weatherSummary = fraction < 0.5
         ? (a->weatherSummary ? a->weatherSummary : b->weatherSummary)
         : (b->weatherSummary ? b->weatherSummary : a->weatherSummary);
+    applyPauseSensors(data, resolved, wall);
     return resolved;
 }
 
@@ -2415,37 +2516,21 @@ std::vector<MotionResumptionCorrection> motionResumptionCorrections(const std::v
     return corrections;
 }
 
-void trimIncompleteTailAndInherit(std::vector<Sample> &samples) {
-    if (samples.size() < 2) { return; }
-    const auto recordedCount = static_cast<std::size_t>(std::count_if(
-        samples.begin(), samples.end(), [](const Sample &sample) { return !sample.isRecordingGap; }));
-    const std::size_t threshold = std::max<std::size_t>(1, (recordedCount + 1) / 2);
-    const auto count = [&](const auto &predicate) { return static_cast<std::size_t>(std::count_if(samples.begin(), samples.end(), predicate)); };
-    const bool needsPosition = count([](const Sample &sample) { return sample.latitude && sample.longitude; }) >= threshold;
-    const bool needsHeartRate = count([](const Sample &sample) { return sample.heartRate.has_value(); }) >= threshold;
-    const bool needsCadence = count([](const Sample &sample) { return sample.cadence.has_value(); }) >= threshold;
-    const bool needsDistance = count([](const Sample &sample) { return sample.distanceMeters && finite(*sample.distanceMeters); }) >= threshold;
-    const bool needsSpeed = count([](const Sample &sample) { return sample.speedMetersPerSecond && finite(*sample.speedMetersPerSecond); }) >= threshold;
-    if (!needsPosition && !needsHeartRate && !needsCadence && !needsDistance && !needsSpeed) { return; }
-    const auto complete = [&](const Sample &sample) {
-        return (!needsPosition || (sample.latitude && sample.longitude))
-            && (!needsHeartRate || sample.heartRate) && (!needsCadence || sample.cadence)
-            && (!needsDistance || (sample.distanceMeters && finite(*sample.distanceMeters)))
-            && (!needsSpeed || (sample.speedMetersPerSecond && finite(*sample.speedMetersPerSecond)));
-    };
-    while (samples.size() > 1 && !complete(samples.back())) {
-        const Sample &tail = samples.back();
-        bool moving = !tail.isRecordingGap && deviceSpeed(tail) >= kMinimumMovingSpeedMetersPerSecond;
-        if (!moving && !tail.isRecordingGap && tail.distanceMeters) {
-            const auto previous = std::find_if(samples.rbegin() + 1, samples.rend(), [](const Sample &sample) {
-                return !sample.isRecordingGap && sample.distanceMeters.has_value();
-            });
-            moving = previous != samples.rend()
-                && *tail.distanceMeters - *previous->distanceMeters > kDistanceEpsilon;
-        }
-        if (moving) { break; }
+// Only discard genuinely empty tail records. Zero power and zero speed
+// are measurements, even when position, cadence or another sensor stopped.
+void trimEmptyTail(std::vector<Sample> &samples) {
+    if (std::none_of(samples.begin(), samples.end(), [](const Sample &sample) {
+        std::uint64_t fields = 0;
+        addAvailableFields(sample, fields);
+        return (fields & ~static_cast<std::uint64_t>(RTO_VALID_TIMESTAMP_UNIX_SECONDS)) != 0;
+    })) return; // A timestamp-only series is still a valid activity clock.
+    while (samples.size() > 1) {
+        std::uint64_t fields = 0;
+        addAvailableFields(samples.back(), fields);
+        if (fields & ~static_cast<std::uint64_t>(RTO_VALID_TIMESTAMP_UNIX_SECONDS)) break;
         samples.pop_back();
     }
+    // Preserve the bounded, past-only moving tail policy. Never fill a stationary sensor dropout.
     for (auto field : {&Sample::heartRate, &Sample::cadence}) {
         auto last = samples.end();
         while (last != samples.begin()) {
@@ -2454,7 +2539,7 @@ void trimIncompleteTailAndInherit(std::vector<Sample> &samples) {
         }
         if (!((*last).*field)) { continue; }
         for (auto current = last + 1; current != samples.end(); ++current) {
-            if (current->isRecordingGap
+            if (current->isRecordingGap || deviceSpeed(*current) < kMinimumMovingSpeedMetersPerSecond
                 || current->elapsedSeconds - last->elapsedSeconds > kMaximumInterpolationGap) { break; }
             if (field == &Sample::cadence && current->cadenceIsRPM != last->cadenceIsRPM) { break; }
             (*current).*field = (*last).*field;
@@ -2742,7 +2827,7 @@ void normalizeSessionData(SessionData &data, bool estimateStartupContactTime) {
         gap.isRecordingGap = true;
         sample = std::move(gap);
     }
-    trimIncompleteTailAndInherit(resampled);
+    trimEmptyTail(resampled);
     if (resampled.empty()) {
         throw FITError(FITErrorKind::noRecordMessages,
             "FIT contains no usable telemetry records.");
@@ -2815,7 +2900,7 @@ void writeCommonSnapshotFields(Snapshot *snapshot, const ResolvedSample &sample,
 template <typename Snapshot>
 bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
                     Snapshot *outSnapshot, RTOCoreErrorV1 *outError,
-                    std::uint32_t version) noexcept;
+                    std::uint32_t version, std::optional<double> wall = std::nullopt) noexcept;
 
 template <typename Point>
 bool validateCopyRequest(const RTOTelemetrySession *session, Point *outPoints,
@@ -2850,15 +2935,15 @@ namespace {
 template <typename Snapshot>
 bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
                     Snapshot *outSnapshot, RTOCoreErrorV1 *outError,
-                    std::uint32_t version) noexcept {
+                    std::uint32_t version, std::optional<double> wall) noexcept {
     initializeError(outError);
-    if (!session || !outSnapshot || !finite(elapsedSeconds) || session->data.samples.empty()) {
+    if (!session || !outSnapshot || !finite(elapsedSeconds) || (wall && !finite(*wall)) || session->data.samples.empty()) {
         writeError(outError, RTO_CORE_ERROR_INVALID_ARGUMENT, "Invalid sample request.");
         return false;
     }
     initializeSnapshot(outSnapshot, version);
     const double elapsed = std::clamp(elapsedSeconds, 0.0, session->data.durationSeconds);
-    const ResolvedSample sample = resolveAt(session->data, elapsed);
+    const ResolvedSample sample = resolveAt(session->data, elapsed, wall);
     std::uint64_t validFields = 0;
     writeCommonSnapshotFields(outSnapshot, sample, validFields);
 
@@ -3036,6 +3121,13 @@ bool rto_session_sample_v7(const RTOTelemetrySession *session, double elapsedSec
                            RTOTelemetrySnapshotV7 *outSnapshot, RTOCoreErrorV1 *outError) {
     return sampleSnapshot(session, elapsedSeconds, outSnapshot, outError,
         RTO_CORE_SNAPSHOT_ABI_VERSION_V7);
+}
+
+bool rto_session_sample_mapped_v7(const RTOTelemetrySession *session, double activeSeconds,
+                                  double wallSeconds, RTOTelemetrySnapshotV7 *outSnapshot,
+                                  RTOCoreErrorV1 *outError) {
+    return sampleSnapshot(session, activeSeconds, outSnapshot, outError,
+        RTO_CORE_SNAPSHOT_ABI_VERSION_V7, wallSeconds);
 }
 
 size_t rto_session_route_point_count_v1(const RTOTelemetrySession *session) {
