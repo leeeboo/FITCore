@@ -418,14 +418,14 @@ std::vector<std::uint8_t> makePartialLapCaloriesFIT(const std::vector<CalorieLap
     return makeFIT(bytes);
 }
 
-std::vector<std::uint8_t> makeOverlongTimelineFIT() {
+std::vector<std::uint8_t> makeOverlongTimelineFIT(unsigned duration = 250001) {
     std::vector<std::uint8_t> data;
     appendRecordDefinition(data, {{253, 4, 6}, {5, 4, 6}});
     data.push_back(0);
     appendUInt32(data, 1'000);
     appendUInt32(data, 0);
     data.push_back(0);
-    appendUInt32(data, 251'001);
+    appendUInt32(data, 1000 + duration);
     appendUInt32(data, 100);
     return makeFIT(data);
 }
@@ -541,9 +541,7 @@ std::vector<std::uint8_t> makeTimestampOrderedLapCaloriesFIT() {
     appendTimestampOnlyRecord(data, 1'000);
     appendTimestampOnlyRecord(data, 1'005);
     appendTimestampOnlyRecord(data, 1'010);
-    // Swift sorts these by message timestamp, not derived end elapsed. This
-    // first lap therefore contributes 70 kcal at t=10 before the second lap
-    // contributes 50 kcal at t=5.
+    // Message timestamps disagree with the measured intervals. Sort by interval end.
     appendLapSummary(data, 1, 1'000, 1'005, 5'000, 5'000, 0, 70);
     appendLapSummary(data, 1, 1'005, 1'000, 5'000, 5'000, 0, 50);
     return makeFIT(data);
@@ -556,8 +554,7 @@ std::vector<std::uint8_t> makeNegativeElapsedLapCaloriesFIT() {
     appendTimestampOnlyRecord(data, 1'000);
     appendTimestampOnlyRecord(data, 1'005);
     // FIT permits a hostile field definition to declare elapsed time as sint32.
-    // The parser retains -5 s; Swift adds its 50 kcal before discarding the
-    // negative point, so the following valid lap resolves to 120 kcal.
+    // The malformed negative interval must not contribute its 50 kcal.
     appendLapTimingCalories(data, 1, 1'000, -5'000, 50);
     appendLapTimingCalories(data, 1, 1'000, 5'000, 70);
     return makeFIT(data);
@@ -1778,6 +1775,7 @@ void checkTimestampFreeRecordsKeepIndexElapsedAndNoClockTime() {
     RTOTelemetrySession *session = rto_session_create_v1(file.utf8Path().c_str(), &error);
     assert(session != nullptr);
     assert(rto_session_duration_v1(session) == 1.0);
+    assert(rto_session_available_fields_v1(session) & RTO_SESSION_INDEX_TIME);
 
     RTOTelemetrySnapshotV1 v1{};
     RTOTelemetrySnapshotV2 v2{};
@@ -1981,7 +1979,7 @@ void checkLongitudeInterpolationAcrossDateLine() {
     }
 }
 
-void checkSwiftCaloriePointOrderingAndNegativeElapsedParity() {
+void checkCaloriePointOrderingAndNegativeElapsed() {
     RTOCoreErrorV1 error{};
     TemporaryFIT timestampOrder(
         makeTimestampOrderedLapCaloriesFIT(),
@@ -1991,9 +1989,13 @@ void checkSwiftCaloriePointOrderingAndNegativeElapsedParity() {
     RTOTelemetrySnapshotV2 sample{};
     assert(rto_session_sample_v2(session, 2.0, &sample, &error));
     // Query the original lap curve rather than a projection onto record times.
-    assert(std::abs(sample.total_calories - 14.0) < 0.000001);
+    assert(std::abs(sample.total_calories - 20.0) < 0.000001);
+    for (double t : {4.99, 5.0, 5.01, 10.0}) {
+        assert(rto_session_sample_v2(session, t, &sample, &error));
+        assert(std::abs(sample.total_calories - (t <= 5 ? t * 10 : 50 + (t - 5) * 14)) < 1e-6);
+    }
     assert(rto_session_sample_v2(session, 7.0, &sample, &error));
-    assert(std::abs(sample.total_calories - 120.0) < 0.000001);
+    assert(std::abs(sample.total_calories - 78.0) < 0.000001);
     rto_session_release_v1(session);
 
     TemporaryFIT negativeElapsed(
@@ -2002,9 +2004,9 @@ void checkSwiftCaloriePointOrderingAndNegativeElapsedParity() {
     session = rto_session_create_v1(negativeElapsed.utf8Path().c_str(), &error);
     assert(session != nullptr);
     assert(rto_session_sample_v2(session, 2.0, &sample, &error));
-    assert(std::abs(sample.total_calories - 48.0) < 0.000001);
+    assert(std::abs(sample.total_calories - 28.0) < 0.000001);
     assert(rto_session_sample_v2(session, 5.0, &sample, &error));
-    assert(std::abs(sample.total_calories - 120.0) < 0.000001);
+    assert(std::abs(sample.total_calories - 70.0) < 0.000001);
     assert((sample.valid_fields & RTO_VALID_TOTAL_CALORIES) != 0);
     rto_session_release_v1(session);
 }
@@ -2044,7 +2046,7 @@ void checkStructuralAndSizeErrorMapping() {
 }
 
 void checkCadenceSportUnits() {
-    for (const auto sport : std::array<std::uint8_t, 5>{1, 2, 21, 0, 255}) {
+    for (const auto sport : std::array<std::uint8_t, 8>{1, 2, 21, 0, 255, 5, 11, 15}) {
         std::vector<std::uint8_t> data{0x41, 0, 0, 18, 0, 2, 2, 4, 0x86, 5, 1, 0, 1};
         appendUInt32(data, 1000);
         data.push_back(sport);
@@ -2070,18 +2072,101 @@ void checkCadenceSportUnits() {
         assert(rto_session_sample_v5(session, 1, &v5, &error));
         assert(v1.cadence_spm == (sport == 21 ? 80 : sport == 2 ? 91 : 181));
         assert(v5.cadence_spm == v1.cadence_spm);
+        RTOTelemetrySnapshotV7 current{};
+        assert(rto_session_sample_v7(session, 1, &current, &error));
+        assert(bool(current.valid_fields & RTO_CADENCE_SPORT_UNSPECIFIED) == (!rpm && sport != 1));
         assert((v1.valid_fields & expectedBit) != 0 && (v1.valid_fields & otherBit) == 0);
         assert((v5.valid_fields & expectedBit) != 0 && (v5.valid_fields & otherBit) == 0);
         rto_session_release_v1(session);
     }
 }
 
+void checkLimitsAndPrefix() {
+    RTOCoreErrorV1 error{};
+    for (bool partial : {false, true}) {
+        std::vector<std::uint8_t> bytes;
+        appendRecordDefinition(bytes, {{253,4,6}, {3,1,2}});
+        for (unsigned t : {1000u, partial ? UINT32_MAX : 1003u, 1012u}) {
+            bytes.push_back(0);
+            appendUInt32(bytes, t);
+            bytes.push_back(117);
+        }
+        const auto fit = makeFIT(bytes);
+        auto *s = rto_session_create_from_bytes_v1(fit.data(), fit.size(), &error);
+        assert(s && rto_session_duration_v1(s) == 12);
+        const auto fields = rto_session_available_fields_v1(s);
+        assert(bool(fields & RTO_SESSION_PARTIAL_TIME) == partial);
+        assert(!(fields & RTO_SESSION_INDEX_TIME));
+        rto_session_release_v1(s);
+    }
+    for (unsigned late : {0u, 1u, 5u, 30u, 31u, 150u}) {
+        std::vector<std::uint8_t> bytes;
+        appendRecordDefinition(bytes, {{253,4,6}, {3,1,2}, {7,2,4}, {0,4,0x85}, {1,4,0x85}});
+        appendPauseSessionDefinition(bytes);
+        for (unsigned second : {late, 180u}) {
+            bytes.push_back(0);
+            appendUInt32(bytes, 1000 + second);
+            bytes.insert(bytes.end(), {165, 71, 1});
+            appendUInt32(bytes, 1000000);
+            appendUInt32(bytes, 2000000);
+        }
+        appendLapSummary(bytes, 2, 1180, 1000, 180000, 180000, 0, 21);
+        const auto fit = makeFIT(bytes);
+        auto *s = rto_session_create_from_bytes_v1(fit.data(), fit.size(), &error);
+        assert(s);
+        for (double t : {0., 1./30, 2./30, std::max(0., late - 0.001), double(late)}) {
+            RTOTelemetrySnapshotV7 frame{};
+            assert(rto_session_sample_v7(s, t, &frame, &error));
+            constexpr auto fields = RTO_VALID_LATITUDE | RTO_VALID_LONGITUDE | RTO_VALID_POWER_WATTS | RTO_VALID_HEART_RATE_BPM;
+            if (t < late) assert(!(frame.valid_fields & fields));
+            if (t == late) assert((frame.valid_fields & fields) == fields);
+        }
+        rto_session_release_v1(s);
+    }
+    auto a = makeSyntheticFIT(), b = makeTimestampFreeFIT();
+    for (int flip : {0,1}) {
+        if (flip) std::swap(a,b);
+        auto both = a;
+        both.insert(both.end(), b.begin(), b.end());
+        for (int damage : {0,1}) {
+            both.back() ^= damage;
+            assert(!rto_session_create_from_bytes_v1(both.data(), both.size(), &error));
+            assert(error.code == RTO_CORE_ERROR_CHAINED_FIT);
+        }
+        auto padded = a;
+        padded.insert(padded.end(), {0,0,255});
+        auto *s = rto_session_create_from_bytes_v1(padded.data(), padded.size(), &error);
+        assert(s);
+        rto_session_release_v1(s);
+        padded.push_back(9);
+        assert(!rto_session_create_from_bytes_v1(padded.data(), padded.size(), &error));
+    }
+    std::vector<std::uint8_t> messages;
+    appendRecordDefinition(messages, {{253,4,6}});
+    for (unsigned n = 2; n <= 250001; ++n) {
+        appendTimestampOnlyRecord(messages, 1000);
+        if (n < 249999) continue;
+        auto fit = makeFIT(messages);
+        auto *s = rto_session_create_from_bytes_v1(fit.data(), fit.size(), &error);
+        if (n <= 250000) {
+            assert(s);
+            rto_session_release_v1(s);
+        } else assert(!s && error.code == RTO_CORE_ERROR_MESSAGE_LIMIT);
+    }
+}
+
 void checkOverlongTimelineIsRejected() {
+    for (unsigned duration : {249999u, 250000u}) {
+        const auto fit = makeOverlongTimelineFIT(duration);
+        auto *session = rto_session_create_from_bytes_v1(fit.data(), fit.size(), nullptr);
+        assert(session && rto_session_duration_v1(session) == duration);
+        rto_session_release_v1(session);
+    }
     TemporaryFIT file(makeOverlongTimelineFIT(), "rto-core-bridge-windows-overlong.fit");
     RTOCoreErrorV1 error{};
     RTOTelemetrySession *session = rto_session_create_v1(file.utf8Path().c_str(), &error);
     assert(session == nullptr);
-    assert(error.code == RTO_CORE_ERROR_INVALID_FIT);
+    assert(error.code == RTO_CORE_ERROR_DURATION_LIMIT);
 }
 
 // Same native/developer field contract as RTOCoreBridgeV4Tests.swift; generated
@@ -2935,6 +3020,12 @@ void checkFitWeatherReports() {
     assert(!rto_session_fit_weather_v1(session, start + 21609, &t, &h) && !t && !h);
     assert(!rto_session_fit_weather_v1(session, std::numeric_limits<double>::quiet_NaN(), &t, &h));
     assert(!rto_session_fit_weather_v1(nullptr, start, nullptr, nullptr));
+    double tt = 0, ht = 0;
+    assert(rto_session_fit_weather_v2(session, start + 6, &t, &h, &tt, &ht) == mask);
+    assert(t == -2 && h == 82 && tt >= start && tt <= start + 6 && ht == start + 8);
+    assert(rto_session_fit_weather_v2(session, start + 3608, &t, &h, &tt, &ht) == RTO_VALID_FIT_HUMIDITY_PERCENT);
+    assert(tt == 0 && ht == start + 8);
+    assert(!rto_session_fit_weather_v2(session, start + 3609, &t, &h, &tt, &ht) && !tt && !ht);
     rto_session_release_v1(session);
 }
 
@@ -3086,7 +3177,8 @@ int main(int argc, char *argv[]) {
     checkMissingFieldAvailabilityAndAltitudeValidity();
     checkTimestampFreeRecordsKeepIndexElapsedAndNoClockTime();
     checkLapCaloriesAndSessionFallback();
-    checkSwiftCaloriePointOrderingAndNegativeElapsedParity();
+    checkCaloriePointOrderingAndNegativeElapsed();
+    checkLimitsAndPrefix();
     checkOverlongTimelineIsRejected();
     checkStructuralAndSizeErrorMapping();
     RTOTelemetrySnapshotV1 invalidSnapshot{};

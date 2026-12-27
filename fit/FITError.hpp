@@ -22,6 +22,7 @@ enum class FITErrorKind {
     recordLimitExceeded,
     activityDurationLimitExceeded,
     noRecordMessages,
+    chainedFile,
 };
 
 /// FIT parsing failures carry only structural information.  In particular,

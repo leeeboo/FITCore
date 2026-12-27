@@ -797,6 +797,19 @@ FITParseResult FITParser::parse(FITByteView bytes) const {
         }
     }
 
+    // FIT permits chained activities. Loading only the first one is silent
+    // data loss. Accept padding, but never ignore a second or damaged stream.
+    const auto *tail = bytes.data + expectedSize;
+    const auto *end = bytes.data + bytes.size;
+    while (tail != end && (*tail == 0 || *tail == 0xff)) ++tail;
+    if (tail != end) {
+        if (end - tail >= 12 && tail[0] >= 12 && tail[8] == '.' && tail[9] == 'F'
+            && tail[10] == 'I' && tail[11] == 'T') {
+            throw FITError(FITErrorKind::chainedFile, "Chained FIT activities must be split before import.");
+        }
+        throw FITError(FITErrorKind::malformedRecord, "Unexpected data after FIT checksum.");
+    }
+
     FITByteReader reader(bytes.data, bytes.size, dataStart, dataEnd);
     std::array<std::optional<FITLocalMessageDefinition>, 16> definitions;
     std::unordered_map<std::uint16_t, FITDeveloperFieldDescription>
