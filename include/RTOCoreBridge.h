@@ -320,9 +320,6 @@ typedef enum RTOCoreErrorCodeV1 {
     RTO_CORE_ERROR_INVALID_FIT = 4,
     RTO_CORE_ERROR_CRC_MISMATCH = 5,
     RTO_CORE_ERROR_NO_USABLE_RECORDS = 6,
-    RTO_CORE_ERROR_MESSAGE_LIMIT = 7,
-    RTO_CORE_ERROR_DURATION_LIMIT = 8,
-    RTO_CORE_ERROR_CHAINED_FIT = 9,
     RTO_CORE_ERROR_INTERNAL = 100
 } RTOCoreErrorCodeV1;
 
@@ -354,22 +351,10 @@ RTO_CORE_EXPORT uint64_t rto_session_available_fields_v1(
 /* Sparse, current FIT weather_conditions at an absolute timestamp. The returned
  * mask uses RTO_VALID_TEMPERATURE_CELSIUS and RTO_VALID_FIT_HUMIDITY_PERCENT.
  * A missing reading clears its bit. V1-V7 snapshot layouts stay frozen. */
-/* V7 retains the legacy SPM slot. This additional flag indicates the
- * conversion is inferred, so new readers can show the original cadence. */
-#define RTO_CADENCE_SPORT_UNSPECIFIED (UINT64_C(1) << 31)
-/* Metadata only, returned by rto_session_available_fields_v1. */
-#define RTO_SESSION_INDEX_TIME (UINT64_C(1) << 32)
-#define RTO_SESSION_PARTIAL_TIME (UINT64_C(1) << 33)
 #define RTO_VALID_FIT_HUMIDITY_PERCENT (UINT64_C(1) << 30)
 RTO_CORE_EXPORT uint64_t rto_session_fit_weather_v1(
     const RTOTelemetrySession *session, double timestamp_unix_seconds,
     int32_t *out_temperature_celsius, int32_t *out_humidity_percent);
-/* The nearest reading for each field within one hour. Timestamps are UTC Unix
- * seconds and zero when absent. The V1 six-hour compatibility window is unchanged. */
-RTO_CORE_EXPORT uint64_t rto_session_fit_weather_v2(
-    const RTOTelemetrySession *session, double timestamp_unix_seconds,
-    int32_t *out_temperature_celsius, int32_t *out_humidity_percent,
-    double *out_temperature_timestamp, double *out_humidity_timestamp);
 RTO_CORE_EXPORT bool rto_session_sample_v1(
     const RTOTelemetrySession *session,
     double elapsed_seconds,
@@ -411,12 +396,6 @@ RTO_CORE_EXPORT bool rto_session_sample_v7(
     double elapsed_seconds,
     RTOTelemetrySnapshotV7 *out_snapshot,
     RTOCoreErrorV1 *out_error);
-
-/* Same V7 layout. Both times are relative to activity start, before clip
- * trimming. The wall clock selects the side of a collapsed timer pause. */
-RTO_CORE_EXPORT bool rto_session_sample_mapped_v7(
-    const RTOTelemetrySession *session, double active_seconds, double wall_seconds,
-    RTOTelemetrySnapshotV7 *out_snapshot, RTOCoreErrorV1 *out_error);
 
 /* Route points contain only samples whose latitude and longitude are both
  * valid and finite, in non-decreasing elapsed order. Copy once when a session

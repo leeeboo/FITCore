@@ -43,10 +43,7 @@ constexpr std::size_t kMaximumResampledSampleCount = 250'001U;
 // elapsed time; a longer record gap is missing telemetry, not a pause.
 constexpr double kMaximumInterpolationGap = 30.0;
 constexpr double kFITUnixEpochOffsetSeconds = 631'065'600.0;
-constexpr std::uint8_t kFITSportRunning = 1;
 constexpr std::uint8_t kFITSportCycling = 2;
-constexpr std::uint8_t kFITSportWalking = 11;
-constexpr std::uint8_t kFITSportHiking = 17;
 constexpr std::uint8_t kFITSportEBiking = 21;
 constexpr double kMinimumSpeedDerivationSegmentSeconds = 0.5;
 constexpr double kMinimumMovingSpeedMetersPerSecond = 0.3;
@@ -69,7 +66,6 @@ constexpr double kResumptionQuietSegmentSpeedMetersPerSecond = 2.5;
 constexpr double kDistanceEpsilon = 0.001;
 constexpr double kLapAnchorDistanceToleranceMeters = 25.0;
 constexpr double kLapAnchorMergeToleranceSeconds = 0.25;
-constexpr double kMaximumLapClockRoundingSeconds = 2.0;
 constexpr double kMinimumAscentDeltaMeters = 1.0;
 constexpr double kMinimumFinalSampleSpeedWindowSeconds = 1.0;
 
@@ -97,7 +93,6 @@ struct Sample {
     std::optional<int> heartRate;
     std::optional<int> cadence;
     bool cadenceIsRPM = false;
-    bool cadenceInferred = false;
     std::optional<double> distanceMeters;
     std::optional<double> speedMetersPerSecond;
     std::optional<int> powerWatts;
@@ -141,19 +136,7 @@ struct TimerPause {
     }
 };
 
-// The timer clock collapses an entire pause to one active timestamp.
-// Preserve its two sides before resampling discards the duplicate records.
-struct PauseSensors {
-    double active;
-    double resumeWall;
-    std::size_t held;
-    std::size_t resumed;
-    double nextReading;
-};
-
 struct SessionData {
-    std::vector<PauseSensors> pauseSensors;
-    std::vector<Sample> boundaryReadings;
     rto::fit::FITWeatherReadings weatherTemperatures;
     rto::fit::FITWeatherReadings weatherHumidities;
     std::optional<std::int32_t> fileUTCOffsetSeconds;
@@ -165,9 +148,6 @@ struct SessionData {
     double durationSeconds = 0.0;
     double wallDurationSeconds = 0.0;
     std::uint64_t availableFields = 0;
-    std::uint64_t timingFlags = 0;
-    double firstRecordElapsed = 0;
-    bool canDerivePrefixDistance = false;
 };
 
 void normalizeSessionData(SessionData &data, bool estimateStartupContactTime = true);
@@ -335,18 +315,6 @@ void mapFITError(const FITError &error, RTOCoreErrorV1 *outError) noexcept {
     case FITErrorKind::fileCRCMismatch:
         writeError(outError, RTO_CORE_ERROR_CRC_MISMATCH,
             "FIT checksum validation failed.");
-        break;
-    case FITErrorKind::recordLimitExceeded:
-        writeError(outError, RTO_CORE_ERROR_MESSAGE_LIMIT,
-            "FIT exceeds 250000 messages. Split a copy before import.");
-        break;
-    case FITErrorKind::activityDurationLimitExceeded:
-        writeError(outError, RTO_CORE_ERROR_DURATION_LIMIT,
-            "FIT exceeds the timeline limit. Split a copy before import.");
-        break;
-    case FITErrorKind::chainedFile:
-        writeError(outError, RTO_CORE_ERROR_CHAINED_FIT,
-            "Chained FIT activities must be split before import.");
         break;
     case FITErrorKind::noRecordMessages:
         writeError(outError, RTO_CORE_ERROR_NO_USABLE_RECORDS,
@@ -618,15 +586,13 @@ void rebaseSessionDistances(std::vector<Sample> &samples, const std::vector<Sess
 std::optional<double> lapEndElapsed(const FITRawLap &lap,
                                     const TimerTimeline &timeline) noexcept {
     if (lap.startTime) {
-        // Some devices leave the timer total at zero and only fill in elapsed.
-        if (lap.totalTimerTimeSeconds
-            && (*lap.totalTimerTimeSeconds != 0.0 || !lap.totalElapsedTimeSeconds)) {
+        if (lap.totalTimerTimeSeconds) {
             return timeline.elapsedAt(*lap.startTime) + *lap.totalTimerTimeSeconds;
         }
         if (lap.totalElapsedTimeSeconds) {
-            // Reject negative durations before projecting through timer pauses.
+            // Preserve the existing invalid-negative calorie ordering contract.
             if (*lap.totalElapsedTimeSeconds < 0.0)
-                return std::nullopt;
+                return timeline.elapsedAt(*lap.startTime) + *lap.totalElapsedTimeSeconds;
             return timeline.elapsedAt(static_cast<double>(*lap.startTime) + *lap.totalElapsedTimeSeconds);
         }
     }
@@ -702,10 +668,6 @@ struct TimedLapCalories {
     std::optional<double> startElapsed;
     double endElapsed;
     std::optional<int> calories;
-
-    // Edges are only accurate to a second or two; the middle still tells
-    // which side of a boundary, or of another lap, this one belongs to.
-    double middle() const noexcept { return (startElapsed.value_or(endElapsed) + endElapsed) / 2.0; }
 };
 
 void appendCaloriePoint(std::vector<CaloriePoint> &points, CaloriePoint point) {
@@ -714,12 +676,6 @@ void appendCaloriePoint(std::vector<CaloriePoint> &points, CaloriePoint point) {
     } else {
         points.push_back(point);
     }
-}
-
-// Lap starts and timer events are whole seconds, durations are not. A lap can
-// therefore run past the next boundary by up to one rounding of each.
-bool isLapClockRounding(double overlap) noexcept {
-    return overlap > 0.0 && overlap <= kMaximumLapClockRoundingSeconds;
 }
 
 void supplementLapCalories(std::vector<CaloriePoint> &points,
@@ -742,18 +698,7 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
     for (const auto &window : windows) {
         for (; lap != laps.end() && lap->endElapsed <= window.startElapsed; ++lap) appendReported(*lap);
         const auto begin = lap;
-        // Rounding adds up over laps and pauses, so the last lap can end after
-        // its session. It still belongs there if most of it does; leaving it
-        // out would count it twice, as the session remainder and as a lap.
-        const auto lapEnd = [&](const TimedLapCalories &value) {
-            return value.middle() < window.endElapsed
-                ? std::min(value.endElapsed, window.endElapsed) : value.endElapsed;
-        };
-        const auto lapStart = [](const TimedLapCalories &value, double previousEnd) {
-            const double start = value.startElapsed.value_or(previousEnd);
-            return isLapClockRounding(previousEnd - start) ? previousEnd : start;
-        };
-        while (lap != laps.end() && lapEnd(*lap) <= window.endElapsed) ++lap;
+        while (lap != laps.end() && lap->endElapsed <= window.endElapsed) ++lap;
 
         bool missing = begin == lap;
         bool validIntervals = window.startElapsed >= merged.back().elapsedSeconds;
@@ -762,9 +707,8 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
         double reported = 0.0;
         double missingDuration = 0.0;
         for (auto current = begin; current != lap; ++current) {
-            const double start = lapStart(*current, previousEnd);
-            const double end = lapEnd(*current);
-            if (start < previousEnd || end < start) {
+            const double start = current->startElapsed.value_or(previousEnd);
+            if (start < previousEnd - 0.001 || current->endElapsed < std::max(start, previousEnd)) {
                 validIntervals = false;
                 break;
             }
@@ -773,7 +717,7 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
                 missing = true;
                 missingDuration += gap;
             }
-            const double duration = end - start;
+            const double duration = current->endElapsed - std::max(start, previousEnd);
             if (current->calories) {
                 if (duration == 0.0 && *current->calories > 0) validIntervals = false;
                 hasReportedLap = true;
@@ -782,7 +726,7 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
                 missing = true;
                 missingDuration += duration;
             }
-            previousEnd = end;
+            previousEnd = current->endElapsed;
         }
         // A missing lap message leaves an uncovered interval, just as a lap
         // without its calorie field does. Preserve reported lap increments.
@@ -809,8 +753,7 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
             previousEnd = window.startElapsed;
             appendCaloriePoint(merged, {previousEnd, cumulative});
             for (auto current = begin; current != lap; ++current) {
-                const double start = lapStart(*current, previousEnd);
-                const double end = lapEnd(*current);
+                const double start = std::max(current->startElapsed.value_or(previousEnd), previousEnd);
                 if (start - previousEnd > 0.001) {
                     cumulative += remainder * ((start - previousEnd) / missingDuration);
                 }
@@ -818,10 +761,10 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
                 if (current->calories) {
                     cumulative += *current->calories;
                 } else if (missingDuration > 0.0) {
-                    cumulative += remainder * (end - start) / missingDuration;
+                    cumulative += remainder * (current->endElapsed - start) / missingDuration;
                 }
-                appendCaloriePoint(merged, {end, cumulative});
-                previousEnd = end;
+                appendCaloriePoint(merged, {current->endElapsed, cumulative});
+                previousEnd = current->endElapsed;
             }
             if (tailGap > 0.001) cumulative += remainder * (tailGap / missingDuration);
         }
@@ -837,47 +780,34 @@ std::vector<CaloriePoint> makeCaloriePoints(const FITParseResult &result,
                                            const std::vector<SessionWindow> &windows,
                                            double recordEnd) {
     std::vector<CaloriePoint> points{{0.0, 0.0}};
-    // Message timestamps can be out of order. Prefer the interval the
-    // device actually timed, and never accumulate calories from negative spans.
-    std::vector<TimedLapCalories> timedLaps;
-    timedLaps.reserve(result.laps.size());
-    for (const auto &lap : result.laps) {
-        const auto end = lapEndElapsed(lap, timeline);
-        const auto start = lap.startTime ? std::optional<double>(timeline.elapsedAt(*lap.startTime)) : std::nullopt;
-        if (!end || !finite(*end) || *end <= 0.0 || (start && *end < *start)) continue;
-        const auto kcal = lap.totalCalories && *lap.totalCalories >= 0 ? lap.totalCalories : std::nullopt;
-        if (start && *start == *end && !kcal) continue;
-        timedLaps.push_back({start, *end, kcal});
+    std::vector<std::pair<std::size_t, const FITRawLap *>> sortedLaps;
+    sortedLaps.reserve(result.laps.size());
+    for (std::size_t index = 0; index < result.laps.size(); ++index) {
+        sortedLaps.emplace_back(index, &result.laps[index]);
     }
-    std::stable_sort(timedLaps.begin(), timedLaps.end(), [](const auto &a, const auto &b) {
-        return a.middle() < b.middle();
+    std::stable_sort(sortedLaps.begin(), sortedLaps.end(), [](const auto &lhs, const auto &rhs) {
+        return lhs.second->timestamp.value_or(0) < rhs.second->timestamp.value_or(0);
     });
+
     double cumulativeCalories = 0.0;
-    double lastEnd = 0.0;
-    bool overlapping = false;
-    bool beyondRounding = false;
-    std::size_t reportedLaps = 0;
-    for (auto &lap : timedLaps) {
-        const double overlap = lastEnd - lap.startElapsed.value_or(lastEnd);
-        overlapping = overlapping || lap.endElapsed <= lastEnd || overlap > 0.0;
-        beyondRounding = beyondRounding || lap.endElapsed <= lastEnd || overlap > kMaximumLapClockRoundingSeconds;
-        lastEnd = lap.endElapsed = std::max(lap.endElapsed, lastEnd);
-        if (!lap.calories) continue;
-        ++reportedLaps;
-        cumulativeCalories += *lap.calories;
-        appendCaloriePoint(points, {lastEnd, cumulativeCalories});
-    }
-    // Devices also write odd lap times around pauses. Laps only describe the
-    // same effort twice when they add up to more than the session (each lap is
-    // rounded to a whole kcal). Then use the session, never stack them.
-    const auto sessionCalories = result.sessions.size() == 1 ? result.sessions.front().totalCalories : std::nullopt;
-    // Clock rounding can explain a short overlap, never a calorie surplus.
-    // Without a summary, retain the short-overlap curve as before.
-    if (overlapping && (sessionCalories
-            ? cumulativeCalories > *sessionCalories + static_cast<double>(reportedLaps)
-            : beyondRounding)) {
-        points.resize(1);
-        timedLaps.clear();
+    std::vector<TimedLapCalories> timedLaps;
+    timedLaps.reserve(sortedLaps.size());
+    for (const auto &[sourceIndex, lap] : sortedLaps) {
+        static_cast<void>(sourceIndex);
+        const std::optional<double> elapsed = lapEndElapsed(*lap, timeline);
+        if (!elapsed || !finite(*elapsed)) continue;
+        const auto calories = lap->totalCalories && *lap->totalCalories >= 0 ? lap->totalCalories : std::nullopt;
+        const auto start = lap->startTime ? std::optional<double>(timeline.elapsedAt(*lap->startTime)) : std::nullopt;
+        timedLaps.push_back({start, *elapsed, calories});
+        if (!calories) continue;
+        // Keep the Swift order deliberately: an anomalous negative elapsed
+        // still contributes to the cumulative lap total before its point is
+        // discarded, so later valid lap points remain byte-for-byte aligned.
+        cumulativeCalories += *calories;
+        if (*elapsed < 0.0) {
+            continue;
+        }
+        appendCaloriePoint(points, {*elapsed, cumulativeCalories});
     }
     if (windows.empty() && result.sessions.size() == 1) {
         const auto &session = result.sessions.front();
@@ -1154,20 +1084,14 @@ SessionData makeSessionData(FITParseResult result) {
     std::stable_sort(sportSessions.begin(), sportSessions.end(), [](const auto *a, const auto *b) {
         return *a->startTime < *b->startTime;
     });
-    const auto recordSample = [&](const FITRawRecord &record, const TimerTimeline *timer, double fallback) {
+    const auto cadenceIsRPM = [&](const FITRawRecord &record) {
         const auto upper = record.timestamp
             ? std::upper_bound(sportSessions.begin(), sportSessions.end(), *record.timestamp,
                 [](std::uint32_t timestamp, const auto *session) { return timestamp < *session->startTime; })
             : sportSessions.begin();
         const auto sport = upper != sportSessions.begin() ? (*(upper - 1))->sport
             : (result.sessions.size() == 1 ? result.sessions.front().sport : std::nullopt);
-        const bool rpm = sport == kFITSportCycling || sport == kFITSportEBiking;
-        Sample sample = makeSample(record, timer, fallback, rpm);
-        // On foot, FIT cadence counts strides of one leg. Swimming, rowing and
-        // unknown sports count something else, so doubling it is only a guess.
-        sample.cadenceInferred = !rpm && sport != kFITSportRunning
-            && sport != kFITSportWalking && sport != kFITSportHiking;
-        return sample;
+        return sport == kFITSportCycling || sport == kFITSportEBiking;
     };
     const bool hasTimestampedRecords = std::any_of(
         result.records.begin(), result.records.end(), [](const FITRawRecord &record) {
@@ -1182,11 +1106,11 @@ SessionData makeSessionData(FITParseResult result) {
         // Mirror Swift's timestamp-free fallback exactly: retain every record
         // in parse order, assign elapsed=index, and leave date/timestamp nil.
         SessionData data;
-        data.timingFlags = RTO_SESSION_INDEX_TIME;
         data.fileUTCOffsetSeconds = result.fileUTCOffsetSeconds;
         data.samples.reserve(result.records.size());
         for (std::size_t index = 0; index < result.records.size(); ++index) {
-            data.samples.push_back(recordSample(result.records[index], nullptr, static_cast<double>(index)));
+            data.samples.push_back(makeSample(
+                result.records[index], nullptr, static_cast<double>(index), cadenceIsRPM(result.records[index])));
         }
         data.durationSeconds = data.samples.back().elapsedSeconds;
         data.wallDurationSeconds = data.durationSeconds;
@@ -1196,7 +1120,6 @@ SessionData makeSessionData(FITParseResult result) {
     }
 
     auto &records = result.records;
-    const auto countBeforeFiltering = records.size();
     records.erase(std::remove_if(records.begin(), records.end(), [](const FITRawRecord &record) {
         return !record.timestamp;
     }), records.end());
@@ -1224,7 +1147,6 @@ SessionData makeSessionData(FITParseResult result) {
     }
     SessionData data;
     data.fileUTCOffsetSeconds = result.fileUTCOffsetSeconds;
-    if (countBeforeFiltering != records.size()) data.timingFlags = RTO_SESSION_PARTIAL_TIME;
     data.weatherTemperatures = std::move(result.weatherTemperatures);
     data.weatherHumidities = std::move(result.weatherHumidities);
     for (auto *readings : {&data.weatherTemperatures, &data.weatherHumidities}) {
@@ -1233,7 +1155,7 @@ SessionData makeSessionData(FITParseResult result) {
     }
     data.samples.reserve(records.size() + result.laps.size());
     for (const FITRawRecord &record : records) {
-        data.samples.push_back(recordSample(record, &timeline, 0.0));
+        data.samples.push_back(makeSample(record, &timeline, 0.0, cadenceIsRPM(record)));
         data.samples.back().altitudeSmoothingSegmentIndex = static_cast<std::size_t>(
             std::upper_bound(altitudeSegmentStarts.begin(), altitudeSegmentStarts.end(), *record.timestamp)
                 - altitudeSegmentStarts.begin());
@@ -1249,46 +1171,18 @@ SessionData makeSessionData(FITParseResult result) {
         if (last != data.samples.rend()) lastRecordedUnixSeconds = last->timestampUnixSeconds;
     }
     data.timerPauses = timeline.pausesThrough(lastRecordTimestamp, lastRecordedUnixSeconds);
-    // Record indices increase monotonically, even across multiple stops with
-    // no intervening sample. Never copy an entire activity for each stop.
-    if (!data.timerPauses.empty()) {
-        constexpr auto missing = std::numeric_limits<std::size_t>::max();
-        const double start = kFITUnixEpochOffsetSeconds + timeline.activityStartTimestamp();
-        std::size_t next = 0, saved = missing;
-        const auto save = [&](std::size_t index) {
-            if (index != saved) {
-                data.boundaryReadings.push_back(data.samples[index]);
-                saved = index;
-            }
-            return data.boundaryReadings.size() - 1;
-        };
-        for (const auto &pause : data.timerPauses) {
-            while (next < data.samples.size() && *data.samples[next].timestampUnixSeconds <= pause.stopUnixSeconds) ++next;
-            const auto held = next ? save(next - 1) : missing;
-            while (next < data.samples.size() && *data.samples[next].timestampUnixSeconds < pause.endUnixSeconds) ++next;
-            const bool exact = !pause.isTerminal && next < data.samples.size()
-                && *data.samples[next].timestampUnixSeconds == pause.endUnixSeconds;
-            const auto resumed = exact ? save(next) : missing;
-            const auto following = next + (exact ? 1 : 0);
-            const double after = following < data.samples.size()
-                ? data.samples[following].elapsedSeconds : pause.activeElapsedSeconds + 1.0;
-            data.pauseSensors.push_back({pause.activeElapsedSeconds, pause.endUnixSeconds - start,
-                held, resumed, after});
-        }
-    }
     if (*records.front().timestamp > timeline.activityStartTimestamp()
         && data.samples.front().elapsedSeconds > 0.0) {
-        // Never copy a later sensor, position or pace back to the start.
-        // A short, plausible distance from zero can still support derived speed.
-        const auto &first = data.samples.front();
-        Sample start{};
-        data.firstRecordElapsed = first.elapsedSeconds;
-        start.isRecordingGap = first.elapsedSeconds > kMaximumInterpolationGap;
-        if (!start.isRecordingGap && first.distanceMeters && *first.distanceMeters >= 0 &&
-            *first.distanceMeters / first.elapsedSeconds <= kMaximumPlausibleStartupSpeedMetersPerSecond)
-            start.distanceMeters = 0.0;
-        data.canDerivePrefixDistance = start.distanceMeters.has_value();
+        Sample start = data.samples.front();
+        start.elapsedSeconds = 0.0;
         start.timestampUnixSeconds = unixTimestamp(timeline.activityStartTimestamp());
+        if (start.cadence) start.cadence = 0;
+        if (start.distanceMeters
+            && *start.distanceMeters / data.samples.front().elapsedSeconds
+                <= kMaximumPlausibleStartupSpeedMetersPerSecond) {
+            start.distanceMeters = 0.0;
+        }
+        start.altitudeSmoothingSegmentIndex = 0;
         data.samples.insert(data.samples.begin(), std::move(start));
     }
     std::stable_sort(data.samples.begin(), data.samples.end(), [](const Sample &lhs, const Sample &rhs) {
@@ -1379,8 +1273,7 @@ SessionData makeSessionData(FITParseResult result) {
 template <typename T>
 std::optional<T> nearest(const std::optional<T> &a, const std::optional<T> &b,
                          double fraction) noexcept {
-    // A missing left observation cannot borrow the next measurement.
-    return fraction >= 1.0 || (fraction >= 0.5 && a && b) ? b : a;
+    return fraction < 0.5 ? (a ? a : b) : (b ? b : a);
 }
 
 std::optional<double> interpolated(const std::optional<double> &a,
@@ -1390,7 +1283,7 @@ std::optional<double> interpolated(const std::optional<double> &a,
         const double value = *a + ((*b - *a) * fraction);
         return finite(value) ? std::optional<double>(value) : std::nullopt;
     }
-    return fraction >= 1.0 ? b : a;
+    return a ? a : b;
 }
 
 int roundedCadence(double value) noexcept {
@@ -1463,7 +1356,6 @@ struct ResolvedSample {
     std::optional<int> heartRate;
     std::optional<int> cadence;
     bool cadenceIsRPM = false;
-    bool cadenceInferred = false;
     std::optional<double> distanceMeters;
     std::optional<double> speedMetersPerSecond;
     std::optional<int> powerWatts;
@@ -1488,68 +1380,7 @@ struct ResolvedSample {
     std::shared_ptr<const std::string> weatherSummary;
 };
 
-// Use measured channels on the appropriate side, without changing the
-// continuous distance/altitude anchors or the timestamp used for wall mapping.
-void applyPauseSensors(const SessionData &data, ResolvedSample &out, std::optional<double> wall) {
-    if (data.pauseSensors.empty()) return;
-    const auto next = std::lower_bound(data.pauseSensors.begin(), data.pauseSensors.end(), out.elapsedSeconds,
-        [](const PauseSensors &p, double t) { return p.active < t; });
-    const auto &readings = data.boundaryReadings;
-    const Sample *record = nullptr;
-    const Sample missing{};
-    if (next != data.pauseSensors.end() &&
-        (next->held >= readings.size() || out.elapsedSeconds > readings[next->held].elapsedSeconds
-         || out.elapsedSeconds == next->active)) {
-        if (next->active == out.elapsedSeconds && wall && *wall >= next->resumeWall && next->resumed < readings.size()) {
-            record = &readings[next->resumed];
-        } else if (next->held < readings.size() &&
-                   out.elapsedSeconds - readings[next->held].elapsedSeconds <= kMaximumInterpolationGap) {
-            record = &readings[next->held];
-        } else {
-            record = &missing; // No usable observation on this side of the stop.
-        }
-    }
-    if (!record && next != data.pauseSensors.begin()) {
-        const auto &last = *(next - 1);
-        if (out.elapsedSeconds < last.nextReading) {
-            const auto idx = last.resumed < readings.size() ? last.resumed : last.held;
-            if (idx < readings.size() && out.elapsedSeconds - readings[idx].elapsedSeconds <= kMaximumInterpolationGap)
-                record = &readings[idx];
-            else
-                record = &missing;
-        }
-    }
-    if (!record) return;
-    out.latitude = record->latitude;
-    out.longitude = record->longitude;
-    out.heartRate = record->heartRate;
-    out.cadence = record->cadence;
-    out.cadenceIsRPM = record->cadenceIsRPM;
-    out.cadenceInferred = record->cadenceInferred;
-    out.speedMetersPerSecond = record->speedMetersPerSecond;
-    out.powerWatts = record->powerWatts;
-    out.strydPowerWatts = record->strydPowerWatts;
-    out.verticalOscillationCentimeters = record->verticalOscillationCentimeters;
-    out.groundContactTimeMilliseconds = record->groundContactTimeMilliseconds;
-    out.groundContactTimePercent = record->groundContactTimePercent;
-    out.groundContactTimeBalancePercent = record->groundContactTimeBalancePercent;
-    out.verticalRatioPercent = record->verticalRatioPercent;
-    out.respirationRateBreathsPerMinute = record->respirationRateBreathsPerMinute;
-    out.stepSpeedLossPercent = record->stepSpeedLossPercent;
-    out.formPowerWatts = record->formPowerWatts;
-    out.airPowerWatts = record->airPowerWatts;
-    out.legSpringStiffnessKilonewtonsPerMeter = record->legSpringStiffnessKilonewtonsPerMeter;
-    out.stepLengthMeters = record->stepLengthMeters;
-    out.temperatureCelsius = record->temperatureCelsius;
-    out.strydTemperatureCelsius = record->strydTemperatureCelsius;
-    out.strydHumidityPercent = record->strydHumidityPercent;
-    out.weatherTemperatureCelsius = record->weatherTemperatureCelsius;
-    out.weatherHumidityPercent = record->weatherHumidityPercent;
-    out.weatherSummary = record->weatherSummary;
-}
-
-ResolvedSample resolveAt(const SessionData &data, double elapsedSeconds,
-                         std::optional<double> wall = std::nullopt) {
+ResolvedSample resolveAt(const SessionData &data, double elapsedSeconds) {
     const auto upper = std::upper_bound(data.samples.begin(), data.samples.end(), elapsedSeconds,
         [](double elapsed, const Sample &sample) { return elapsed < sample.elapsedSeconds; });
     const Sample *a = nullptr;
@@ -1594,7 +1425,7 @@ ResolvedSample resolveAt(const SessionData &data, double elapsedSeconds,
     } else if (validPosition(*a)) {
         resolved.latitude = a->latitude;
         resolved.longitude = a->longitude;
-    } else if (fraction >= 1.0 && validPosition(*b)) {
+    } else if (validPosition(*b)) {
         resolved.latitude = b->latitude;
         resolved.longitude = b->longitude;
     }
@@ -1614,8 +1445,7 @@ ResolvedSample resolveAt(const SessionData &data, double elapsedSeconds,
     resolved.speedMetersPerSecond = interpolated(a->speedMetersPerSecond, b->speedMetersPerSecond, fraction);
     resolved.heartRate = nearest(a->heartRate, b->heartRate, fraction);
     resolved.cadenceIsRPM = fraction < 1.0 ? a->cadenceIsRPM : b->cadenceIsRPM;
-    resolved.cadenceInferred = fraction < 1.0 ? a->cadenceInferred : b->cadenceInferred;
-    resolved.cadence = a->cadenceIsRPM == b->cadenceIsRPM && a->cadenceInferred == b->cadenceInferred
+    resolved.cadence = a->cadenceIsRPM == b->cadenceIsRPM
         ? interpolatedCadence(a->cadence, b->cadence, fraction)
         : (fraction < 1.0 ? a->cadence : b->cadence);
     resolved.powerWatts = nearest(a->powerWatts, b->powerWatts, fraction);
@@ -1660,7 +1490,6 @@ ResolvedSample resolveAt(const SessionData &data, double elapsedSeconds,
     resolved.weatherSummary = fraction < 0.5
         ? (a->weatherSummary ? a->weatherSummary : b->weatherSummary)
         : (b->weatherSummary ? b->weatherSummary : a->weatherSummary);
-    applyPauseSensors(data, resolved, wall);
     return resolved;
 }
 
@@ -1679,7 +1508,6 @@ Sample makeSample(const ResolvedSample &resolved) {
     sample.heartRate = resolved.heartRate;
     sample.cadence = resolved.cadence;
     sample.cadenceIsRPM = resolved.cadenceIsRPM;
-    sample.cadenceInferred = resolved.cadenceInferred;
     sample.distanceMeters = resolved.distanceMeters;
     sample.speedMetersPerSecond = resolved.speedMetersPerSecond;
     sample.powerWatts = resolved.powerWatts;
@@ -2587,21 +2415,37 @@ std::vector<MotionResumptionCorrection> motionResumptionCorrections(const std::v
     return corrections;
 }
 
-// Only discard genuinely empty tail records. Zero power and zero speed
-// are measurements, even when position, cadence or another sensor stopped.
-void trimEmptyTail(std::vector<Sample> &samples) {
-    if (std::none_of(samples.begin(), samples.end(), [](const Sample &sample) {
-        std::uint64_t fields = 0;
-        addAvailableFields(sample, fields);
-        return (fields & ~static_cast<std::uint64_t>(RTO_VALID_TIMESTAMP_UNIX_SECONDS)) != 0;
-    })) return; // A timestamp-only series is still a valid activity clock.
-    while (samples.size() > 1) {
-        std::uint64_t fields = 0;
-        addAvailableFields(samples.back(), fields);
-        if (fields & ~static_cast<std::uint64_t>(RTO_VALID_TIMESTAMP_UNIX_SECONDS)) break;
+void trimIncompleteTailAndInherit(std::vector<Sample> &samples) {
+    if (samples.size() < 2) { return; }
+    const auto recordedCount = static_cast<std::size_t>(std::count_if(
+        samples.begin(), samples.end(), [](const Sample &sample) { return !sample.isRecordingGap; }));
+    const std::size_t threshold = std::max<std::size_t>(1, (recordedCount + 1) / 2);
+    const auto count = [&](const auto &predicate) { return static_cast<std::size_t>(std::count_if(samples.begin(), samples.end(), predicate)); };
+    const bool needsPosition = count([](const Sample &sample) { return sample.latitude && sample.longitude; }) >= threshold;
+    const bool needsHeartRate = count([](const Sample &sample) { return sample.heartRate.has_value(); }) >= threshold;
+    const bool needsCadence = count([](const Sample &sample) { return sample.cadence.has_value(); }) >= threshold;
+    const bool needsDistance = count([](const Sample &sample) { return sample.distanceMeters && finite(*sample.distanceMeters); }) >= threshold;
+    const bool needsSpeed = count([](const Sample &sample) { return sample.speedMetersPerSecond && finite(*sample.speedMetersPerSecond); }) >= threshold;
+    if (!needsPosition && !needsHeartRate && !needsCadence && !needsDistance && !needsSpeed) { return; }
+    const auto complete = [&](const Sample &sample) {
+        return (!needsPosition || (sample.latitude && sample.longitude))
+            && (!needsHeartRate || sample.heartRate) && (!needsCadence || sample.cadence)
+            && (!needsDistance || (sample.distanceMeters && finite(*sample.distanceMeters)))
+            && (!needsSpeed || (sample.speedMetersPerSecond && finite(*sample.speedMetersPerSecond)));
+    };
+    while (samples.size() > 1 && !complete(samples.back())) {
+        const Sample &tail = samples.back();
+        bool moving = !tail.isRecordingGap && deviceSpeed(tail) >= kMinimumMovingSpeedMetersPerSecond;
+        if (!moving && !tail.isRecordingGap && tail.distanceMeters) {
+            const auto previous = std::find_if(samples.rbegin() + 1, samples.rend(), [](const Sample &sample) {
+                return !sample.isRecordingGap && sample.distanceMeters.has_value();
+            });
+            moving = previous != samples.rend()
+                && *tail.distanceMeters - *previous->distanceMeters > kDistanceEpsilon;
+        }
+        if (moving) { break; }
         samples.pop_back();
     }
-    // Preserve the bounded, past-only moving tail policy. Never fill a stationary sensor dropout.
     for (auto field : {&Sample::heartRate, &Sample::cadence}) {
         auto last = samples.end();
         while (last != samples.begin()) {
@@ -2610,9 +2454,9 @@ void trimEmptyTail(std::vector<Sample> &samples) {
         }
         if (!((*last).*field)) { continue; }
         for (auto current = last + 1; current != samples.end(); ++current) {
-            if (current->isRecordingGap || deviceSpeed(*current) < kMinimumMovingSpeedMetersPerSecond
+            if (current->isRecordingGap
                 || current->elapsedSeconds - last->elapsedSeconds > kMaximumInterpolationGap) { break; }
-            if (field == &Sample::cadence && (current->cadenceIsRPM != last->cadenceIsRPM || current->cadenceInferred != last->cadenceInferred)) { break; }
+            if (field == &Sample::cadence && current->cadenceIsRPM != last->cadenceIsRPM) { break; }
             (*current).*field = (*last).*field;
         }
     }
@@ -2751,7 +2595,7 @@ RTOAltitudePointV2 makeAltitudePoint(const Sample &sample, double wallStartUnixS
 void rebuildSessionViews(SessionData &data) {
     data.routePoints.clear();
     data.altitudePoints.clear();
-    data.availableFields = RTO_VALID_ELAPSED_SECONDS | data.timingFlags;
+    data.availableFields = RTO_VALID_ELAPSED_SECONDS;
     if (!data.weatherTemperatures.empty()) data.availableFields |= RTO_VALID_TEMPERATURE_CELSIUS;
     if (!data.weatherHumidities.empty()) data.availableFields |= RTO_VALID_FIT_HUMIDITY_PERCENT;
     if (data.samples.empty()) {
@@ -2891,18 +2735,6 @@ void normalizeSessionData(SessionData &data, bool estimateStartupContactTime) {
     if (estimateStartupContactTime) enrichStartupGroundContactTime(resampled, source);
     enrichTotalAscent(resampled);
     for (Sample &sample : resampled) {
-        // Motion filters may estimate cadence or contact time from a later
-        // running sample. They cannot establish pre-record observations.
-        if (sample.elapsedSeconds < data.firstRecordElapsed && !sample.isRecordingGap) {
-            Sample prefix;
-            prefix.elapsedSeconds = sample.elapsedSeconds;
-            prefix.timestampUnixSeconds = sample.timestampUnixSeconds;
-            if (data.canDerivePrefixDistance) {
-                prefix.distanceMeters = sample.distanceMeters;
-                prefix.speedMetersPerSecond = sample.speedMetersPerSecond;
-            }
-            sample = std::move(prefix);
-        }
         if (!sample.isRecordingGap) { continue; }
         Sample gap;
         gap.elapsedSeconds = sample.elapsedSeconds;
@@ -2910,7 +2742,7 @@ void normalizeSessionData(SessionData &data, bool estimateStartupContactTime) {
         gap.isRecordingGap = true;
         sample = std::move(gap);
     }
-    trimEmptyTail(resampled);
+    trimIncompleteTailAndInherit(resampled);
     if (resampled.empty()) {
         throw FITError(FITErrorKind::noRecordMessages,
             "FIT contains no usable telemetry records.");
@@ -2983,7 +2815,7 @@ void writeCommonSnapshotFields(Snapshot *snapshot, const ResolvedSample &sample,
 template <typename Snapshot>
 bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
                     Snapshot *outSnapshot, RTOCoreErrorV1 *outError,
-                    std::uint32_t version, std::optional<double> wall = std::nullopt) noexcept;
+                    std::uint32_t version) noexcept;
 
 template <typename Point>
 bool validateCopyRequest(const RTOTelemetrySession *session, Point *outPoints,
@@ -3018,15 +2850,15 @@ namespace {
 template <typename Snapshot>
 bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
                     Snapshot *outSnapshot, RTOCoreErrorV1 *outError,
-                    std::uint32_t version, std::optional<double> wall) noexcept {
+                    std::uint32_t version) noexcept {
     initializeError(outError);
-    if (!session || !outSnapshot || !finite(elapsedSeconds) || (wall && !finite(*wall)) || session->data.samples.empty()) {
+    if (!session || !outSnapshot || !finite(elapsedSeconds) || session->data.samples.empty()) {
         writeError(outError, RTO_CORE_ERROR_INVALID_ARGUMENT, "Invalid sample request.");
         return false;
     }
     initializeSnapshot(outSnapshot, version);
     const double elapsed = std::clamp(elapsedSeconds, 0.0, session->data.durationSeconds);
-    const ResolvedSample sample = resolveAt(session->data, elapsed, wall);
+    const ResolvedSample sample = resolveAt(session->data, elapsed);
     std::uint64_t validFields = 0;
     writeCommonSnapshotFields(outSnapshot, sample, validFields);
 
@@ -3089,9 +2921,6 @@ bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
             outSnapshot->stryd_humidity_percent = *sample.strydHumidityPercent;
             validFields |= RTO_VALID_STRYD_HUMIDITY_PERCENT;
         }
-    }
-    if constexpr (std::is_same_v<Snapshot, RTOTelemetrySnapshotV7>) {
-        if (sample.cadence && sample.cadenceInferred) validFields |= RTO_CADENCE_SPORT_UNSPECIFIED;
     }
     outSnapshot->valid_fields = validFields;
     return true;
@@ -3209,13 +3038,6 @@ bool rto_session_sample_v7(const RTOTelemetrySession *session, double elapsedSec
         RTO_CORE_SNAPSHOT_ABI_VERSION_V7);
 }
 
-bool rto_session_sample_mapped_v7(const RTOTelemetrySession *session, double activeSeconds,
-                                  double wallSeconds, RTOTelemetrySnapshotV7 *outSnapshot,
-                                  RTOCoreErrorV1 *outError) {
-    return sampleSnapshot(session, activeSeconds, outSnapshot, outError,
-        RTO_CORE_SNAPSHOT_ABI_VERSION_V7, wallSeconds);
-}
-
 size_t rto_session_route_point_count_v1(const RTOTelemetrySession *session) {
     return session ? session->data.routePoints.size() : 0;
 }
@@ -3238,43 +3060,28 @@ double rto_session_wall_duration_v1(const RTOTelemetrySession *session) {
     return session ? session->data.wallDurationSeconds : 0.0;
 }
 
-static uint64_t fit_weather_at(const RTOTelemetrySession *session, double timestamp,
-                                     int32_t *temperature, int32_t *humidity,
-                                     double *temperature_time, double *humidity_time, double max_gap) {
-    if (temperature_time) *temperature_time = 0;
-    if (humidity_time) *humidity_time = 0;
+uint64_t rto_session_fit_weather_v1(const RTOTelemetrySession *session, double timestamp,
+                                     int32_t *temperature, int32_t *humidity) {
     if (temperature) *temperature = 0;
     if (humidity) *humidity = 0;
     if (!session || !std::isfinite(timestamp)) return 0;
     const double time = timestamp - kFITUnixEpochOffsetSeconds;
-    // Resolve the two
+    // Same six-hour limit as the host weather timeline. Resolve the two
     // fields independently: a temperature-only report must not erase humidity.
-    const auto read = [time, max_gap](const auto &readings, int32_t *out, double *when) {
+    const auto read = [time](const auto &readings, int32_t *out) {
         if (readings.empty()) return false;
         auto it = std::upper_bound(readings.begin(), readings.end(), time,
             [](double t, const auto &point) { return t < point.first; });
         if (it != readings.begin() && (it == readings.end()
             || time - (it - 1)->first <= it->first - time)) --it;
-        if (std::abs(time - it->first) > max_gap) return false;
+        if (std::abs(time - it->first) > 6 * 3600) return false;
         if (out) *out = it->second;
-        if (when) *when = it->first + kFITUnixEpochOffsetSeconds;
         return true;
     };
     std::uint64_t flags = 0;
-    if (read(session->data.weatherTemperatures, temperature, temperature_time)) flags |= RTO_VALID_TEMPERATURE_CELSIUS;
-    if (read(session->data.weatherHumidities, humidity, humidity_time)) flags |= RTO_VALID_FIT_HUMIDITY_PERCENT;
+    if (read(session->data.weatherTemperatures, temperature)) flags |= RTO_VALID_TEMPERATURE_CELSIUS;
+    if (read(session->data.weatherHumidities, humidity)) flags |= RTO_VALID_FIT_HUMIDITY_PERCENT;
     return flags;
-}
-
-uint64_t rto_session_fit_weather_v1(const RTOTelemetrySession *session, double timestamp,
-                                     int32_t *temperature, int32_t *humidity) {
-    return fit_weather_at(session, timestamp, temperature, humidity, nullptr, nullptr, 6 * 3600);
-}
-
-uint64_t rto_session_fit_weather_v2(const RTOTelemetrySession *session, double timestamp,
-                                     int32_t *temperature, int32_t *humidity,
-                                     double *temperature_time, double *humidity_time) {
-    return fit_weather_at(session, timestamp, temperature, humidity, temperature_time, humidity_time, 3600);
 }
 
 bool rto_session_file_utc_offset_v1(const RTOTelemetrySession *session,
