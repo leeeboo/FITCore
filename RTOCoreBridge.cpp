@@ -855,11 +855,15 @@ std::vector<CaloriePoint> makeCaloriePoints(const FITParseResult &result,
     double cumulativeCalories = 0.0;
     double lastEnd = 0.0;
     bool overlapping = false;
+    bool beyondRounding = false;
+    std::size_t reportedLaps = 0;
     for (auto &lap : timedLaps) {
         const double overlap = lastEnd - lap.startElapsed.value_or(lastEnd);
-        overlapping = overlapping || lap.endElapsed <= lastEnd || (overlap > 0.0 && !isLapClockRounding(overlap));
+        overlapping = overlapping || lap.endElapsed <= lastEnd || overlap > 0.0;
+        beyondRounding = beyondRounding || lap.endElapsed <= lastEnd || overlap > kMaximumLapClockRoundingSeconds;
         lastEnd = lap.endElapsed = std::max(lap.endElapsed, lastEnd);
         if (!lap.calories) continue;
+        ++reportedLaps;
         cumulativeCalories += *lap.calories;
         appendCaloriePoint(points, {lastEnd, cumulativeCalories});
     }
@@ -867,8 +871,11 @@ std::vector<CaloriePoint> makeCaloriePoints(const FITParseResult &result,
     // same effort twice when they add up to more than the session (each lap is
     // rounded to a whole kcal). Then use the session, never stack them.
     const auto sessionCalories = result.sessions.size() == 1 ? result.sessions.front().totalCalories : std::nullopt;
-    if (overlapping && (!sessionCalories
-            || cumulativeCalories > *sessionCalories + static_cast<double>(timedLaps.size()))) {
+    // Clock rounding can explain a short overlap, never a calorie surplus.
+    // Without a summary, retain the short-overlap curve as before.
+    if (overlapping && (sessionCalories
+            ? cumulativeCalories > *sessionCalories + static_cast<double>(reportedLaps)
+            : beyondRounding)) {
         points.resize(1);
         timedLaps.clear();
     }

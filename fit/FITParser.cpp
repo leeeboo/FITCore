@@ -855,8 +855,8 @@ FITParseResult parseMessages(FITByteView bytes, const FITSegment &segment,
 // loss, but watches also append heart-rate strap data or settings as segments
 // of their own. Accept padding and intact segments without any activity, and
 // never ignore a second or damaged stream.
-void rejectFurtherActivities(FITByteView bytes, std::size_t offset, const FITParserOptions &options) {
-    std::size_t messageCount = 0;
+void rejectFurtherActivities(FITByteView bytes, std::size_t offset, const FITParserOptions &options,
+                             std::size_t &messageCount) {
     while (true) {
         while (offset != bytes.size && (bytes[offset] == 0 || bytes[offset] == 0xff)) ++offset;
         if (offset == bytes.size) return;
@@ -868,13 +868,18 @@ void rejectFurtherActivities(FITByteView bytes, std::size_t offset, const FITPar
         bool activity = true;
         try {
             const FITSegment segment = readSegment(tail, options.validateCRC);
-            // Empty segments count too, so a crafted file stays bounded.
-            if (++messageCount <= options.maximumMessageCount) {
-                const auto parsed = parseMessages(tail, segment, options.maximumMessageCount, messageCount);
-                activity = !parsed.records.empty() || !parsed.sessions.empty() || !parsed.laps.empty();
+            // Definitions already count. Charge one slot only for empty segments
+            // so they cannot evade the work limit or penalize normal attachments.
+            if (segment.dataStart == segment.dataEnd && ++messageCount > options.maximumMessageCount) {
+                throw FITError(FITErrorKind::recordLimitExceeded,
+                    "FIT message count exceeds the configured limit.", offset,
+                    options.maximumMessageCount, messageCount);
             }
+            const auto parsed = parseMessages(tail, segment, options.maximumMessageCount, messageCount);
+            activity = !parsed.records.empty() || !parsed.sessions.empty() || !parsed.laps.empty();
             offset += segment.end;
-        } catch (const FITError &) {
+        } catch (const FITError &error) {
+            if (error.kind() == FITErrorKind::recordLimitExceeded) throw;
             // Unreadable, so it cannot be shown to be harmless.
         }
         if (activity) {
@@ -949,8 +954,8 @@ FITParseResult FITParser::parse(FITByteView bytes) const {
     }
 
     const FITSegment activity = readSegment(bytes, options_.validateCRC);
-    rejectFurtherActivities(bytes, activity.end, options_);
     std::size_t messageCount = 0;
+    rejectFurtherActivities(bytes, activity.end, options_, messageCount);
     FITParseResult result = parseMessages(bytes, activity, options_.maximumMessageCount, messageCount);
 
     if (result.records.empty()) {

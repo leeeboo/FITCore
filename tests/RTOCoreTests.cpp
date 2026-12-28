@@ -1947,6 +1947,13 @@ void checkLapCaloriesIgnoreClockRounding() {
         // Some devices leave the timer total at zero and only fill in elapsed.
         {{{0, 0, 10'000, 30}, {10, 0, 10'000, 5}, {20, 0, 11'000, 30}}, 31'000, 65,
             {{5, 15}, {10, 30}, {20, 35}, {31, 65}}},
+        // Small clock overlaps do not justify large calorie discrepancies.
+        {{{0, 16'000, 16'000, 30}, {15, 16'000, 16'000, 35}}, 31'000, 50,
+            {{15.5, 25}, {31, 50}}},
+        {{{0, 16'000, 16'000, 30}, {15, 16'000, 16'000, 35}}, 31'000, 64,
+            {{16, 30}, {31, 65}}},
+        {{{0, 16'000, 16'000, 30}, {15, 16'000, 16'000, 35}}, 31'000, missing,
+            {{16, 30}, {31, 65}}},
         // Laps counting the same effort twice still fall back to the session.
         {{{0, 20'600, 20'600, 30}, {10, 10'800, 10'800, 20}, {20, 11'000, 11'000, 30}}, 31'000, 62,
             {{15.5, 31}, {31, 62}}},
@@ -2277,11 +2284,24 @@ void checkTrailingHeartRateSegment() {
     truncated.pop_back();
     assert(errorFor(truncated) != RTO_CORE_ERROR_NONE);
     assert(errorFor(append(append(activity, heartRate), {9})) != RTO_CORE_ERROR_NONE);
+    // A single file-wide budget includes definitions, even across segments.
+    std::vector<std::uint8_t> records;
+    appendRecordDefinition(records, {{253, 4, 6}});
+    appendTimestampOnlyRecord(records, 1'000);
+    appendTimestampOnlyRecord(records, 1'001);
+    const auto first = makeFIT(records); // 3 messages
+    std::vector<std::uint8_t> hr{0x40, 0, 0, 132, 0, 1, 6, 1, 2};
+    for (int i = 0; i < 249'994; ++i) hr.insert(hr.end(), {0, 150});
+    const auto withSettings = append(first, settings); // 5 messages
+    assert(errorFor(append(withSettings, makeFIT(hr))) == RTO_CORE_ERROR_NONE);
+    hr.insert(hr.end(), {0, 150});
+    assert(errorFor(append(withSettings, makeFIT(hr))) == RTO_CORE_ERROR_MESSAGE_LIMIT);
+    assert(errorFor(append(append(first, makeFIT(hr)), settings)) == RTO_CORE_ERROR_MESSAGE_LIMIT);
     // Endless empty segments stay within the message limit.
     auto endless = activity;
     const auto empty = makeFIT({});
     for (unsigned index = 0; index <= 250'000; ++index) endless.insert(endless.end(), empty.begin(), empty.end());
-    assert(errorFor(endless) != RTO_CORE_ERROR_NONE);
+    assert(errorFor(endless) == RTO_CORE_ERROR_MESSAGE_LIMIT);
 }
 
 void checkOverlongTimelineIsRejected() {
