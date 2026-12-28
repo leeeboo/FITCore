@@ -656,71 +656,13 @@ void appendMessage(
     }
 }
 
-} // namespace
+struct FITSegment {
+    std::size_t dataStart = 0;
+    std::size_t dataEnd = 0;
+    std::size_t end = 0;
+};
 
-bool FITRawRecord::hasTelemetryPayload() const noexcept {
-    return timestamp
-        || latitude
-        || longitude
-        || altitudeMeters
-        || heartRate
-        || cadence
-        || distanceMeters
-        || speedMetersPerSecond
-        || powerWatts
-        || strydPowerWatts
-        || verticalOscillationCentimeters
-        || groundContactTimeMilliseconds
-        || groundContactTimePercent
-        || groundContactTimeBalancePercent
-        || verticalRatioPercent
-        || respirationRateBreathsPerMinute
-        || stepSpeedLossPercent
-        || formPowerWatts
-        || airPowerWatts
-        || legSpringStiffnessKilonewtonsPerMeter
-        || stepLengthMeters
-        || temperatureCelsius
-        || strydTemperatureCelsius
-        || strydHumidityPercent;
-}
-
-bool FITRawEvent::isTimerStart() const noexcept {
-    return event && eventType && *event == 0 && *eventType == 0;
-}
-
-bool FITRawEvent::isTimerStop() const noexcept {
-    return event && eventType && *event == 0
-        && (*eventType == 1 || *eventType == 4
-            || *eventType == 8 || *eventType == 9);
-}
-
-FITParseResult FITParser::parse(FITByteView bytes) const {
-    if (bytes.data == nullptr && bytes.size != 0) {
-        throw FITError(
-            FITErrorKind::malformedRecord,
-            "FIT byte storage is unavailable."
-        );
-    }
-    if (bytes.size > options_.maximumFileSizeBytes) {
-        throw FITError(
-            FITErrorKind::fileTooLarge,
-            "FIT file exceeds the configured size limit.",
-            0,
-            options_.maximumFileSizeBytes,
-            bytes.size
-        );
-    }
-    if (bytes.size < 14) {
-        throw FITError(
-            FITErrorKind::fileTooSmall,
-            "FIT file is too small.",
-            0,
-            14,
-            bytes.size
-        );
-    }
-
+FITSegment readSegment(FITByteView bytes, bool validateCRC) {
     const std::size_t headerSize = bytes[0];
     if (headerSize < 12) {
         throw FITError(
@@ -759,7 +701,7 @@ FITParseResult FITParser::parse(FITByteView bytes) const {
         );
     }
 
-    if (options_.validateCRC) {
+    if (validateCRC) {
         if (headerSize >= 14) {
             const FITByteView headerCRCBytes{bytes.data + headerSize - 2, 2};
             const std::uint16_t expectedHeaderCRC = readUInt16(
@@ -796,21 +738,12 @@ FITParseResult FITParser::parse(FITByteView bytes) const {
             );
         }
     }
+    return {dataStart, dataEnd, expectedSize};
+}
 
-    // FIT permits chained activities. Loading only the first one is silent
-    // data loss. Accept padding, but never ignore a second or damaged stream.
-    const auto *tail = bytes.data + expectedSize;
-    const auto *end = bytes.data + bytes.size;
-    while (tail != end && (*tail == 0 || *tail == 0xff)) ++tail;
-    if (tail != end) {
-        if (end - tail >= 12 && tail[0] >= 12 && tail[8] == '.' && tail[9] == 'F'
-            && tail[10] == 'I' && tail[11] == 'T') {
-            throw FITError(FITErrorKind::chainedFile, "Chained FIT activities must be split before import.");
-        }
-        throw FITError(FITErrorKind::malformedRecord, "Unexpected data after FIT checksum.");
-    }
-
-    FITByteReader reader(bytes.data, bytes.size, dataStart, dataEnd);
+FITParseResult parseMessages(FITByteView bytes, const FITSegment &segment,
+                             std::size_t maximumMessageCount, std::size_t &messageCount) {
+    FITByteReader reader(bytes.data, bytes.size, segment.dataStart, segment.dataEnd);
     std::array<std::optional<FITLocalMessageDefinition>, 16> definitions;
     std::unordered_map<std::uint16_t, FITDeveloperFieldDescription>
         developerFieldDescriptions;
@@ -819,18 +752,17 @@ FITParseResult FITParser::parse(FITByteView bytes) const {
     std::optional<std::uint32_t> lastTimestamp;
     FITParseResult result;
     std::optional<std::int32_t> deviceUTCOffsetSeconds;
-    std::size_t messageCount = 0;
 
     while (!reader.isAtEnd()) {
         const std::size_t recordOffset = reader.offset();
         const std::uint8_t header = reader.readUInt8();
         ++messageCount;
-        if (messageCount > options_.maximumMessageCount) {
+        if (messageCount > maximumMessageCount) {
             throw FITError(
                 FITErrorKind::recordLimitExceeded,
                 "FIT message count exceeds the configured limit.",
                 recordOffset,
-                options_.maximumMessageCount,
+                maximumMessageCount,
                 messageCount
             );
         }
@@ -915,6 +847,111 @@ FITParseResult FITParser::parse(FITByteView bytes) const {
             throw malformedRecord(recordOffset);
         }
     }
+    if (!result.fileUTCOffsetSeconds) result.fileUTCOffsetSeconds = deviceUTCOffsetSeconds;
+    return result;
+}
+
+// FIT permits chained activities. Loading only the first one is silent data
+// loss, but watches also append heart-rate strap data or settings as segments
+// of their own. Accept padding and intact segments without any activity, and
+// never ignore a second or damaged stream.
+void rejectFurtherActivities(FITByteView bytes, std::size_t offset, const FITParserOptions &options) {
+    std::size_t messageCount = 0;
+    while (true) {
+        while (offset != bytes.size && (bytes[offset] == 0 || bytes[offset] == 0xff)) ++offset;
+        if (offset == bytes.size) return;
+        const FITByteView tail{bytes.data + offset, bytes.size - offset};
+        if (tail.size < 14 || tail[0] < 12 || tail[8] != '.' || tail[9] != 'F'
+            || tail[10] != 'I' || tail[11] != 'T') {
+            throw FITError(FITErrorKind::malformedRecord, "Unexpected data after FIT checksum.");
+        }
+        bool activity = true;
+        try {
+            const FITSegment segment = readSegment(tail, options.validateCRC);
+            // Empty segments count too, so a crafted file stays bounded.
+            if (++messageCount <= options.maximumMessageCount) {
+                const auto parsed = parseMessages(tail, segment, options.maximumMessageCount, messageCount);
+                activity = !parsed.records.empty() || !parsed.sessions.empty() || !parsed.laps.empty();
+            }
+            offset += segment.end;
+        } catch (const FITError &) {
+            // Unreadable, so it cannot be shown to be harmless.
+        }
+        if (activity) {
+            throw FITError(FITErrorKind::chainedFile, "Chained FIT activities must be split before import.");
+        }
+    }
+}
+
+} // namespace
+
+bool FITRawRecord::hasTelemetryPayload() const noexcept {
+    return timestamp
+        || latitude
+        || longitude
+        || altitudeMeters
+        || heartRate
+        || cadence
+        || distanceMeters
+        || speedMetersPerSecond
+        || powerWatts
+        || strydPowerWatts
+        || verticalOscillationCentimeters
+        || groundContactTimeMilliseconds
+        || groundContactTimePercent
+        || groundContactTimeBalancePercent
+        || verticalRatioPercent
+        || respirationRateBreathsPerMinute
+        || stepSpeedLossPercent
+        || formPowerWatts
+        || airPowerWatts
+        || legSpringStiffnessKilonewtonsPerMeter
+        || stepLengthMeters
+        || temperatureCelsius
+        || strydTemperatureCelsius
+        || strydHumidityPercent;
+}
+
+bool FITRawEvent::isTimerStart() const noexcept {
+    return event && eventType && *event == 0 && *eventType == 0;
+}
+
+bool FITRawEvent::isTimerStop() const noexcept {
+    return event && eventType && *event == 0
+        && (*eventType == 1 || *eventType == 4
+            || *eventType == 8 || *eventType == 9);
+}
+
+FITParseResult FITParser::parse(FITByteView bytes) const {
+    if (bytes.data == nullptr && bytes.size != 0) {
+        throw FITError(
+            FITErrorKind::malformedRecord,
+            "FIT byte storage is unavailable."
+        );
+    }
+    if (bytes.size > options_.maximumFileSizeBytes) {
+        throw FITError(
+            FITErrorKind::fileTooLarge,
+            "FIT file exceeds the configured size limit.",
+            0,
+            options_.maximumFileSizeBytes,
+            bytes.size
+        );
+    }
+    if (bytes.size < 14) {
+        throw FITError(
+            FITErrorKind::fileTooSmall,
+            "FIT file is too small.",
+            0,
+            14,
+            bytes.size
+        );
+    }
+
+    const FITSegment activity = readSegment(bytes, options_.validateCRC);
+    rejectFurtherActivities(bytes, activity.end, options_);
+    std::size_t messageCount = 0;
+    FITParseResult result = parseMessages(bytes, activity, options_.maximumMessageCount, messageCount);
 
     if (result.records.empty()) {
         throw FITError(
@@ -922,7 +959,6 @@ FITParseResult FITParser::parse(FITByteView bytes) const {
             "FIT contains no record messages."
         );
     }
-    if (!result.fileUTCOffsetSeconds) result.fileUTCOffsetSeconds = deviceUTCOffsetSeconds;
     // COROS stores Stryd running power in the standard field. Require the
     // Stryd-specific companion values on the same record; ordinary COROS or
     // Garmin native power must never become Stryd power just by being present.

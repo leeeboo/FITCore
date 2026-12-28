@@ -43,7 +43,10 @@ constexpr std::size_t kMaximumResampledSampleCount = 250'001U;
 // elapsed time; a longer record gap is missing telemetry, not a pause.
 constexpr double kMaximumInterpolationGap = 30.0;
 constexpr double kFITUnixEpochOffsetSeconds = 631'065'600.0;
+constexpr std::uint8_t kFITSportRunning = 1;
 constexpr std::uint8_t kFITSportCycling = 2;
+constexpr std::uint8_t kFITSportWalking = 11;
+constexpr std::uint8_t kFITSportHiking = 17;
 constexpr std::uint8_t kFITSportEBiking = 21;
 constexpr double kMinimumSpeedDerivationSegmentSeconds = 0.5;
 constexpr double kMinimumMovingSpeedMetersPerSecond = 0.3;
@@ -66,6 +69,7 @@ constexpr double kResumptionQuietSegmentSpeedMetersPerSecond = 2.5;
 constexpr double kDistanceEpsilon = 0.001;
 constexpr double kLapAnchorDistanceToleranceMeters = 25.0;
 constexpr double kLapAnchorMergeToleranceSeconds = 0.25;
+constexpr double kMaximumLapClockRoundingSeconds = 2.0;
 constexpr double kMinimumAscentDeltaMeters = 1.0;
 constexpr double kMinimumFinalSampleSpeedWindowSeconds = 1.0;
 
@@ -614,7 +618,9 @@ void rebaseSessionDistances(std::vector<Sample> &samples, const std::vector<Sess
 std::optional<double> lapEndElapsed(const FITRawLap &lap,
                                     const TimerTimeline &timeline) noexcept {
     if (lap.startTime) {
-        if (lap.totalTimerTimeSeconds) {
+        // Some devices leave the timer total at zero and only fill in elapsed.
+        if (lap.totalTimerTimeSeconds
+            && (*lap.totalTimerTimeSeconds != 0.0 || !lap.totalElapsedTimeSeconds)) {
             return timeline.elapsedAt(*lap.startTime) + *lap.totalTimerTimeSeconds;
         }
         if (lap.totalElapsedTimeSeconds) {
@@ -696,6 +702,10 @@ struct TimedLapCalories {
     std::optional<double> startElapsed;
     double endElapsed;
     std::optional<int> calories;
+
+    // Edges are only accurate to a second or two; the middle still tells
+    // which side of a boundary, or of another lap, this one belongs to.
+    double middle() const noexcept { return (startElapsed.value_or(endElapsed) + endElapsed) / 2.0; }
 };
 
 void appendCaloriePoint(std::vector<CaloriePoint> &points, CaloriePoint point) {
@@ -704,6 +714,12 @@ void appendCaloriePoint(std::vector<CaloriePoint> &points, CaloriePoint point) {
     } else {
         points.push_back(point);
     }
+}
+
+// Lap starts and timer events are whole seconds, durations are not. A lap can
+// therefore run past the next boundary by up to one rounding of each.
+bool isLapClockRounding(double overlap) noexcept {
+    return overlap > 0.0 && overlap <= kMaximumLapClockRoundingSeconds;
 }
 
 void supplementLapCalories(std::vector<CaloriePoint> &points,
@@ -726,7 +742,18 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
     for (const auto &window : windows) {
         for (; lap != laps.end() && lap->endElapsed <= window.startElapsed; ++lap) appendReported(*lap);
         const auto begin = lap;
-        while (lap != laps.end() && lap->endElapsed <= window.endElapsed) ++lap;
+        // Rounding adds up over laps and pauses, so the last lap can end after
+        // its session. It still belongs there if most of it does; leaving it
+        // out would count it twice, as the session remainder and as a lap.
+        const auto lapEnd = [&](const TimedLapCalories &value) {
+            return value.middle() < window.endElapsed
+                ? std::min(value.endElapsed, window.endElapsed) : value.endElapsed;
+        };
+        const auto lapStart = [](const TimedLapCalories &value, double previousEnd) {
+            const double start = value.startElapsed.value_or(previousEnd);
+            return isLapClockRounding(previousEnd - start) ? previousEnd : start;
+        };
+        while (lap != laps.end() && lapEnd(*lap) <= window.endElapsed) ++lap;
 
         bool missing = begin == lap;
         bool validIntervals = window.startElapsed >= merged.back().elapsedSeconds;
@@ -735,8 +762,9 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
         double reported = 0.0;
         double missingDuration = 0.0;
         for (auto current = begin; current != lap; ++current) {
-            const double start = current->startElapsed.value_or(previousEnd);
-            if (start < previousEnd - 0.001 || current->endElapsed < std::max(start, previousEnd)) {
+            const double start = lapStart(*current, previousEnd);
+            const double end = lapEnd(*current);
+            if (start < previousEnd || end < start) {
                 validIntervals = false;
                 break;
             }
@@ -745,7 +773,7 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
                 missing = true;
                 missingDuration += gap;
             }
-            const double duration = current->endElapsed - std::max(start, previousEnd);
+            const double duration = end - start;
             if (current->calories) {
                 if (duration == 0.0 && *current->calories > 0) validIntervals = false;
                 hasReportedLap = true;
@@ -754,7 +782,7 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
                 missing = true;
                 missingDuration += duration;
             }
-            previousEnd = current->endElapsed;
+            previousEnd = end;
         }
         // A missing lap message leaves an uncovered interval, just as a lap
         // without its calorie field does. Preserve reported lap increments.
@@ -781,7 +809,8 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
             previousEnd = window.startElapsed;
             appendCaloriePoint(merged, {previousEnd, cumulative});
             for (auto current = begin; current != lap; ++current) {
-                const double start = std::max(current->startElapsed.value_or(previousEnd), previousEnd);
+                const double start = lapStart(*current, previousEnd);
+                const double end = lapEnd(*current);
                 if (start - previousEnd > 0.001) {
                     cumulative += remainder * ((start - previousEnd) / missingDuration);
                 }
@@ -789,10 +818,10 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
                 if (current->calories) {
                     cumulative += *current->calories;
                 } else if (missingDuration > 0.0) {
-                    cumulative += remainder * (current->endElapsed - start) / missingDuration;
+                    cumulative += remainder * (end - start) / missingDuration;
                 }
-                appendCaloriePoint(merged, {current->endElapsed, cumulative});
-                previousEnd = current->endElapsed;
+                appendCaloriePoint(merged, {end, cumulative});
+                previousEnd = end;
             }
             if (tailGap > 0.001) cumulative += remainder * (tailGap / missingDuration);
         }
@@ -821,24 +850,27 @@ std::vector<CaloriePoint> makeCaloriePoints(const FITParseResult &result,
         timedLaps.push_back({start, *end, kcal});
     }
     std::stable_sort(timedLaps.begin(), timedLaps.end(), [](const auto &a, const auto &b) {
-        return a.endElapsed < b.endElapsed;
+        return a.middle() < b.middle();
     });
     double cumulativeCalories = 0.0;
     double lastEnd = 0.0;
-    bool conflict = false;
-    for (const auto &lap : timedLaps) {
-        if (lap.endElapsed <= lastEnd || (lap.startElapsed && *lap.startElapsed < lastEnd - 0.001)) {
-            conflict = true;
-            break;
-        }
-        lastEnd = lap.endElapsed;
+    bool overlapping = false;
+    for (auto &lap : timedLaps) {
+        const double overlap = lastEnd - lap.startElapsed.value_or(lastEnd);
+        overlapping = overlapping || lap.endElapsed <= lastEnd || (overlap > 0.0 && !isLapClockRounding(overlap));
+        lastEnd = lap.endElapsed = std::max(lap.endElapsed, lastEnd);
         if (!lap.calories) continue;
         cumulativeCalories += *lap.calories;
         appendCaloriePoint(points, {lastEnd, cumulativeCalories});
     }
-    if (conflict) {
+    // Devices also write odd lap times around pauses. Laps only describe the
+    // same effort twice when they add up to more than the session (each lap is
+    // rounded to a whole kcal). Then use the session, never stack them.
+    const auto sessionCalories = result.sessions.size() == 1 ? result.sessions.front().totalCalories : std::nullopt;
+    if (overlapping && (!sessionCalories
+            || cumulativeCalories > *sessionCalories + static_cast<double>(timedLaps.size()))) {
         points.resize(1);
-        timedLaps.clear(); // use session summaries, never stack overlapping laps
+        timedLaps.clear();
     }
     if (windows.empty() && result.sessions.size() == 1) {
         const auto &session = result.sessions.front();
@@ -1124,7 +1156,10 @@ SessionData makeSessionData(FITParseResult result) {
             : (result.sessions.size() == 1 ? result.sessions.front().sport : std::nullopt);
         const bool rpm = sport == kFITSportCycling || sport == kFITSportEBiking;
         Sample sample = makeSample(record, timer, fallback, rpm);
-        sample.cadenceInferred = !rpm && sport != 1; // FIT running is the only unambiguous step cadence
+        // On foot, FIT cadence counts strides of one leg. Swimming, rowing and
+        // unknown sports count something else, so doubling it is only a guess.
+        sample.cadenceInferred = !rpm && sport != kFITSportRunning
+            && sport != kFITSportWalking && sport != kFITSportHiking;
         return sample;
     };
     const bool hasTimestampedRecords = std::any_of(
