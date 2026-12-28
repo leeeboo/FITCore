@@ -136,6 +136,14 @@ struct TimerPause {
     }
 };
 
+// The timer clock maps both sides of a pause to the same active second.
+// Keep the affected observations before resampling removes duplicate times.
+struct PauseReading {
+    double beginWall;
+    double endWall;
+    Sample reading;
+};
+
 struct SessionData {
     rto::fit::FITWeatherReadings weatherTemperatures;
     rto::fit::FITWeatherReadings weatherHumidities;
@@ -145,10 +153,38 @@ struct SessionData {
     std::vector<RTOAltitudePointV2> altitudePoints;
     std::vector<CaloriePoint> caloriePoints;
     std::vector<TimerPause> timerPauses;
+    std::vector<PauseReading> pauseReadings;
     double durationSeconds = 0.0;
     double wallDurationSeconds = 0.0;
     std::uint64_t availableFields = 0;
 };
+
+void collectPauseReadings(SessionData &data, double startUnixSeconds) {
+    const auto &samples = data.samples;
+    std::size_t next = 0;
+    for (const auto &pause : data.timerPauses) {
+        if (pause.isTerminal) continue; // No restart to leak a reading from.
+        while (next < samples.size() && *samples[next].timestampUnixSeconds <= pause.stopUnixSeconds) ++next;
+        const auto *held = next ? &samples[next - 1] : nullptr;
+        while (next < samples.size() && *samples[next].timestampUnixSeconds < pause.endUnixSeconds) ++next;
+        if (next == samples.size()) break;
+        const auto &resumed = samples[next];
+        const double begin = held ? *held->timestampUnixSeconds - startUnixSeconds : 0.0;
+        const double end = *resumed.timestampUnixSeconds - startUnixSeconds;
+        // Several pauses may fall between the same two measurements.
+        if (!data.pauseReadings.empty() && data.pauseReadings.back().beginWall == begin) {
+            data.pauseReadings.back().endWall = end;
+        } else {
+            data.pauseReadings.push_back({begin, end, held ? *held : Sample{}});
+        }
+        if (next && next + 1 < samples.size() && samples[next - 1].elapsedSeconds == resumed.elapsedSeconds) {
+            // When a stop-side record exists, normalization keeps it and drops
+            // the one at restart. Recover that observation until the next one.
+            const double until = *samples[next + 1].timestampUnixSeconds - startUnixSeconds;
+            data.pauseReadings.push_back({end, until, resumed});
+        }
+    }
+}
 
 void normalizeSessionData(SessionData &data, bool estimateStartupContactTime = true);
 double distanceBaseline(const std::vector<Sample> &samples);
@@ -1171,6 +1207,7 @@ SessionData makeSessionData(FITParseResult result) {
         if (last != data.samples.rend()) lastRecordedUnixSeconds = last->timestampUnixSeconds;
     }
     data.timerPauses = timeline.pausesThrough(lastRecordTimestamp, lastRecordedUnixSeconds);
+    collectPauseReadings(data, kFITUnixEpochOffsetSeconds + timeline.activityStartTimestamp());
     if (*records.front().timestamp > timeline.activityStartTimestamp()
         && data.samples.front().elapsedSeconds > 0.0) {
         Sample start = data.samples.front();
@@ -2812,10 +2849,44 @@ void writeCommonSnapshotFields(Snapshot *snapshot, const ResolvedSample &sample,
     }
 }
 
-template <typename Snapshot>
-bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
-                    Snapshot *outSnapshot, RTOCoreErrorV1 *outError,
-                    std::uint32_t version) noexcept;
+void applyPauseReading(const SessionData &data, double wall, ResolvedSample &out) noexcept {
+    const auto &readings = data.pauseReadings;
+    if (readings.empty() || out.isRecordingGap) return;
+    const auto it = std::upper_bound(readings.begin(), readings.end(), wall,
+        [](double t, const PauseReading &p) { return t < p.beginWall; });
+    if (it == readings.begin()) return;
+    const auto &interval = *(it - 1);
+    // A final start/stop pair can land beyond the normalized recording.
+    // Leave that tail untouched when there is no playable restart.
+    if (wall >= interval.endWall || interval.endWall > data.wallDurationSeconds) return;
+    const auto &last = interval.reading;
+    const Sample missing{};
+    const auto &record = out.elapsedSeconds - last.elapsedSeconds <= kMaximumInterpolationGap
+        ? last : missing;
+    // Keep the original time, distance, calorie and elevation anchors.
+    out.latitude = record.latitude;
+    out.longitude = record.longitude;
+    out.heartRate = record.heartRate;
+    out.cadence = record.cadence;
+    out.cadenceIsRPM = record.cadenceIsRPM;
+    out.speedMetersPerSecond = record.speedMetersPerSecond;
+    out.powerWatts = record.powerWatts;
+    out.strydPowerWatts = record.strydPowerWatts;
+    out.verticalOscillationCentimeters = record.verticalOscillationCentimeters;
+    out.groundContactTimeMilliseconds = record.groundContactTimeMilliseconds;
+    out.groundContactTimePercent = record.groundContactTimePercent;
+    out.groundContactTimeBalancePercent = record.groundContactTimeBalancePercent;
+    out.verticalRatioPercent = record.verticalRatioPercent;
+    out.respirationRateBreathsPerMinute = record.respirationRateBreathsPerMinute;
+    out.stepSpeedLossPercent = record.stepSpeedLossPercent;
+    out.formPowerWatts = record.formPowerWatts;
+    out.airPowerWatts = record.airPowerWatts;
+    out.legSpringStiffnessKilonewtonsPerMeter = record.legSpringStiffnessKilonewtonsPerMeter;
+    out.stepLengthMeters = record.stepLengthMeters;
+    out.temperatureCelsius = record.temperatureCelsius;
+    out.strydTemperatureCelsius = record.strydTemperatureCelsius;
+    out.strydHumidityPercent = record.strydHumidityPercent;
+}
 
 template <typename Point>
 bool validateCopyRequest(const RTOTelemetrySession *session, Point *outPoints,
@@ -2850,15 +2921,17 @@ namespace {
 template <typename Snapshot>
 bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
                     Snapshot *outSnapshot, RTOCoreErrorV1 *outError,
-                    std::uint32_t version) noexcept {
+                    std::uint32_t version, std::optional<double> wallSeconds = std::nullopt) noexcept {
     initializeError(outError);
-    if (!session || !outSnapshot || !finite(elapsedSeconds) || session->data.samples.empty()) {
+    if (!session || !outSnapshot || !finite(elapsedSeconds) || (wallSeconds && !finite(*wallSeconds))
+        || session->data.samples.empty()) {
         writeError(outError, RTO_CORE_ERROR_INVALID_ARGUMENT, "Invalid sample request.");
         return false;
     }
     initializeSnapshot(outSnapshot, version);
     const double elapsed = std::clamp(elapsedSeconds, 0.0, session->data.durationSeconds);
-    const ResolvedSample sample = resolveAt(session->data, elapsed);
+    ResolvedSample sample = resolveAt(session->data, elapsed);
+    if (wallSeconds) applyPauseReading(session->data, *wallSeconds, sample);
     std::uint64_t validFields = 0;
     writeCommonSnapshotFields(outSnapshot, sample, validFields);
 
@@ -3036,6 +3109,13 @@ bool rto_session_sample_v7(const RTOTelemetrySession *session, double elapsedSec
                            RTOTelemetrySnapshotV7 *outSnapshot, RTOCoreErrorV1 *outError) {
     return sampleSnapshot(session, elapsedSeconds, outSnapshot, outError,
         RTO_CORE_SNAPSHOT_ABI_VERSION_V7);
+}
+
+bool rto_session_sample_mapped_v7(const RTOTelemetrySession *session, double activeSeconds,
+                                  double wallSeconds, RTOTelemetrySnapshotV7 *outSnapshot,
+                                  RTOCoreErrorV1 *outError) {
+    return sampleSnapshot(session, activeSeconds, outSnapshot, outError,
+                          RTO_CORE_SNAPSHOT_ABI_VERSION_V7, wallSeconds);
 }
 
 size_t rto_session_route_point_count_v1(const RTOTelemetrySession *session) {

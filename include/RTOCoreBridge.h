@@ -397,6 +397,15 @@ RTO_CORE_EXPORT bool rto_session_sample_v7(
     RTOTelemetrySnapshotV7 *out_snapshot,
     RTOCoreErrorV1 *out_error);
 
+/* Same snapshot and active-time mapping as V7. Pass the corresponding
+ * untrimmed wall time (including stops) to distinguish both sides of a pause. */
+RTO_CORE_EXPORT bool rto_session_sample_mapped_v7(
+    const RTOTelemetrySession *session,
+    double active_elapsed_seconds,
+    double wall_elapsed_seconds,
+    RTOTelemetrySnapshotV7 *out_snapshot,
+    RTOCoreErrorV1 *out_error);
+
 /* Route points contain only samples whose latitude and longitude are both
  * valid and finite, in non-decreasing elapsed order. Copy once when a session
  * is acquired; do not call per frame. */

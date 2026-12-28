@@ -1124,6 +1124,70 @@ void checkPauseResumeC1() {
     rto_session_release_v1(session);
 }
 
+std::vector<std::uint8_t> makeMappedPauseFIT(unsigned lead, unsigned delay, unsigned last = 120) {
+    std::vector<std::uint8_t> data;
+    appendRecordDefinition(data, {
+        {253,4,6}, {0,4,0x85}, {1,4,0x85}, {2,2,4}, {3,1,2}, {4,1,2},
+        {5,4,6}, {6,4,6}, {7,2,4}, {13,1,1}});
+    appendPauseEventDefinition(data);
+    appendTimerEvent(data, 1000, 0);
+    appendTimerEvent(data, 1030, 1);
+    appendTimerEvent(data, 1090, 0);
+    for (unsigned t = 0; t <= last; ++t) {
+        if (t > 30 - lead && t < 90 + delay) continue;
+        const bool before = t <= 30;
+        appendSparseFullRecord(data, 1000 + t, before ? 1000000 : 8000000, 1200000, 3000,
+            before ? 162 : 102, before ? 80 : 70, (before ? t : t - 60) * 300,
+            3000, before ? 310 : 55, 20);
+    }
+    return makeFIT(data);
+}
+
+void checkMappedPauseReadings() {
+    // A stop and a restart share an active timestamp. Exercise the two sides
+    // in reverse order so a previous frame cannot supply the held reading.
+    for (unsigned lead : {1U, 0U, 5U}) for (unsigned delay : {0U, 1U, 2U}) {
+        const auto bytes = makeMappedPauseFIT(lead, delay);
+        auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+        assert(session);
+        for (int frame = 30 * 94; frame >= 30 * 24; --frame) {
+            const double wall = frame / 30.0;
+            const double active = wall - std::clamp(wall - 30.0, 0.0, 60.0);
+            RTOTelemetrySnapshotV7 out{}, legacy{};
+            assert(rto_session_sample_mapped_v7(session, active, wall, &out, nullptr));
+            assert(rto_session_sample_v7(session, active, &legacy, nullptr));
+            const bool before = wall < 90 + delay;
+            assert(out.heart_rate_bpm == (before ? 162 : 102));
+            assert(out.power_watts == (before ? 310 : 55));
+            assert(out.cadence_spm == (before ? 160 : 140));
+            assert((out.valid_fields & RTO_VALID_LATITUDE) && (out.latitude < 0.25) == before);
+            assert(out.elapsed_seconds == legacy.elapsed_seconds);
+            assert(out.distance_m == legacy.distance_m && out.altitude_m == legacy.altitude_m);
+            assert(out.timestamp_unix_seconds == legacy.timestamp_unix_seconds);
+            if (wall < 30 - lead || wall >= 91 + delay) {
+                assert(std::memcmp(&legacy, &out, sizeof(out)) == 0);
+            }
+        }
+        RTOCoreErrorV1 error{};
+        RTOTelemetrySnapshotV7 invalid{};
+        assert(!rto_session_sample_mapped_v7(
+            session, 30, std::numeric_limits<double>::quiet_NaN(), &invalid, &error));
+        assert(error.code == RTO_CORE_ERROR_INVALID_ARGUMENT);
+        rto_session_release_v1(session);
+    }
+
+    // A last record at restart can collapse into the exact stop sample.
+    // If the recording ends there, keep the existing end-of-activity result.
+    const auto bytes = makeMappedPauseFIT(0, 0, 90);
+    auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+    assert(session && rto_session_wall_duration_v1(session) == 30);
+    RTOTelemetrySnapshotV7 out{}, legacy{};
+    assert(rto_session_sample_mapped_v7(session, 30, 30, &out, nullptr));
+    assert(rto_session_sample_v7(session, 30, &legacy, nullptr));
+    assert(std::memcmp(&legacy, &out, sizeof(out)) == 0);
+    rto_session_release_v1(session);
+}
+
 void checkSparseTimerPauseBoundaries() {
     for (const bool withLap : {false, true}) {
         const auto bytes = makeSummaryAfterResumeFIT(withLap);
@@ -2709,6 +2773,7 @@ bool writeParityFixtures(const std::filesystem::path &directory) {
         {"unit-resume", makeResumeCatchUpFIT()},
         {"unit-basic", makeSyntheticFIT()}, {"unit-tail-offset", makeSessionTailFIT()},
         {"pause", makePausedFIT()}, {"long-pause", makePausedFIT(1, 300)},
+        {"pause-no-stop-record", makeMappedPauseFIT(1, 0)},
         {"sparse-two-pauses", makeSparseTimerPauseFIT(SparseTimerPauses::two)},
         {"summary-after-resume", makeSummaryAfterResumeFIT()},
         {"sparse-terminal-pause", makeSparseTimerPauseFIT(SparseTimerPauses::terminalSecond)},
@@ -3007,6 +3072,7 @@ int main(int argc, char *argv[]) {
     checkSparseFieldValidityAndInterpolation();
     checkRecordingGapValidity();
     checkLongTimerPauseIsNotRecordingGap();
+    checkMappedPauseReadings();
     checkFractionalCadenceParity();
     checkCadenceDropoutEndpoints();
     checkMissingFieldAvailabilityAndAltitudeValidity();
