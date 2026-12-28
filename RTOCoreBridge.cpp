@@ -136,8 +136,8 @@ struct TimerPause {
     }
 };
 
-// The timer clock maps both sides of a pause to the same active second.
-// Keep the affected observations before resampling removes duplicate times.
+// Without a record at the stop, resampling can pull a later reading
+// across the pause. Keep the preceding observation and the gap it covers.
 struct PauseReading {
     double beginWall;
     double endWall;
@@ -164,25 +164,16 @@ void collectPauseReadings(SessionData &data, double startUnixSeconds) {
     std::size_t next = 0;
     for (const auto &pause : data.timerPauses) {
         if (pause.isTerminal) continue; // No restart to leak a reading from.
-        while (next < samples.size() && *samples[next].timestampUnixSeconds <= pause.stopUnixSeconds) ++next;
-        const auto *held = next ? &samples[next - 1] : nullptr;
-        while (next < samples.size() && *samples[next].timestampUnixSeconds < pause.endUnixSeconds) ++next;
+        while (next < samples.size() && *samples[next].timestampUnixSeconds < pause.stopUnixSeconds) ++next;
         if (next == samples.size()) break;
-        const auto &resumed = samples[next];
-        const double begin = held ? *held->timestampUnixSeconds - startUnixSeconds : 0.0;
-        const double end = *resumed.timestampUnixSeconds - startUnixSeconds;
+        // A record at the stop or during the pause already takes precedence
+        // in the normalized series. Only bridge a gap spanning the whole pause.
+        if (!next || *samples[next].timestampUnixSeconds < pause.endUnixSeconds) continue;
+        const auto &held = samples[next - 1];
+        const double begin = *held.timestampUnixSeconds - startUnixSeconds;
         // Several pauses may fall between the same two measurements.
-        if (!data.pauseReadings.empty() && data.pauseReadings.back().beginWall == begin) {
-            data.pauseReadings.back().endWall = end;
-        } else {
-            data.pauseReadings.push_back({begin, end, held ? *held : Sample{}});
-        }
-        if (next && next + 1 < samples.size() && samples[next - 1].elapsedSeconds == resumed.elapsedSeconds) {
-            // When a stop-side record exists, normalization keeps it and drops
-            // the one at restart. Recover that observation until the next one.
-            const double until = *samples[next + 1].timestampUnixSeconds - startUnixSeconds;
-            data.pauseReadings.push_back({end, until, resumed});
-        }
+        if (!data.pauseReadings.empty() && data.pauseReadings.back().beginWall == begin) continue;
+        data.pauseReadings.push_back({begin, *samples[next].timestampUnixSeconds - startUnixSeconds, held});
     }
 }
 
@@ -2858,7 +2849,8 @@ void applyPauseReading(const SessionData &data, double wall, ResolvedSample &out
     const auto &interval = *(it - 1);
     // A final start/stop pair can land beyond the normalized recording.
     // Leave that tail untouched when there is no playable restart.
-    if (wall >= interval.endWall || interval.endWall > data.wallDurationSeconds) return;
+    if (wall <= interval.beginWall || wall >= interval.endWall
+        || interval.endWall > data.wallDurationSeconds) return;
     const auto &last = interval.reading;
     const Sample missing{};
     const auto &record = out.elapsedSeconds - last.elapsedSeconds <= kMaximumInterpolationGap

@@ -1156,17 +1156,21 @@ void checkMappedPauseReadings() {
             RTOTelemetrySnapshotV7 out{}, legacy{};
             assert(rto_session_sample_mapped_v7(session, active, wall, &out, nullptr));
             assert(rto_session_sample_v7(session, active, &legacy, nullptr));
-            const bool before = wall < 90 + delay;
-            assert(out.heart_rate_bpm == (before ? 162 : 102));
-            assert(out.power_watts == (before ? 310 : 55));
-            assert(out.cadence_spm == (before ? 160 : 140));
-            assert((out.valid_fields & RTO_VALID_LATITUDE) && (out.latitude < 0.25) == before);
+            // An existing stop record already wins at the collapsed timestamp.
+            // The original sampler owns that case and all post-record frames.
+            if (lead == 0 || wall <= 30 - lead || wall >= 90 + delay) {
+                assert(std::memcmp(&legacy, &out, sizeof(out)) == 0);
+            }
+            if (lead != 0 || wall < 90) {
+                const bool before = wall < 90 + delay;
+                assert(out.heart_rate_bpm == (before ? 162 : 102));
+                assert(out.power_watts == (before ? 310 : 55));
+                assert(out.cadence_spm == (before ? 160 : 140));
+                assert((out.valid_fields & RTO_VALID_LATITUDE) && (out.latitude < 0.25) == before);
+            }
             assert(out.elapsed_seconds == legacy.elapsed_seconds);
             assert(out.distance_m == legacy.distance_m && out.altitude_m == legacy.altitude_m);
             assert(out.timestamp_unix_seconds == legacy.timestamp_unix_seconds);
-            if (wall < 30 - lead || wall >= 91 + delay) {
-                assert(std::memcmp(&legacy, &out, sizeof(out)) == 0);
-            }
         }
         RTOCoreErrorV1 error{};
         RTOTelemetrySnapshotV7 invalid{};
