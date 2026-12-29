@@ -397,8 +397,9 @@ RTO_CORE_EXPORT bool rto_session_sample_v7(
     RTOTelemetrySnapshotV7 *out_snapshot,
     RTOCoreErrorV1 *out_error);
 
-/* Same snapshot and active-time mapping as V7. Pass the corresponding
- * untrimmed wall time (including stops) to distinguish both sides of a pause. */
+/* Pass the corresponding untrimmed wall time (including stops) to distinguish
+ * both sides of a pause. Only this display sampler fills short gaps between
+ * heart rate (up to 10 s) or power (up to 3 s) observations while the timer runs. */
 RTO_CORE_EXPORT bool rto_session_sample_mapped_v7(
     const RTOTelemetrySession *session,
     double active_elapsed_seconds,

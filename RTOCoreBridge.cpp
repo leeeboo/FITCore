@@ -144,6 +144,12 @@ struct PauseReading {
     Sample reading;
 };
 
+struct SensorGap {
+    double beginWall, endWall;
+    int from, to;
+    double beginSlope, endSlope;
+};
+
 struct SessionData {
     rto::fit::FITWeatherReadings weatherTemperatures;
     rto::fit::FITWeatherReadings weatherHumidities;
@@ -154,10 +160,81 @@ struct SessionData {
     std::vector<CaloriePoint> caloriePoints;
     std::vector<TimerPause> timerPauses;
     std::vector<PauseReading> pauseReadings;
+    std::vector<SensorGap> heartRateGaps, powerGaps;
     double durationSeconds = 0.0;
     double wallDurationSeconds = 0.0;
     std::uint64_t availableFields = 0;
 };
+
+// Collect from real observations only. Resampling and lap anchors can already
+// have replaced a missing field with its nearest neighbor.
+struct SensorTrack {
+    const Sample *last = nullptr;
+    double previousSpan = 0.0;
+    double previousSlope = 0.0;
+
+    void observe(const Sample &sample, std::optional<int> Sample::*field, double startUnix,
+                 double limit, std::vector<SensorGap> &gaps) {
+        if (!(sample.*field)) return; // An explicit 0 W is an observation.
+        const auto *left = last;
+        last = &sample;
+        if (!left) return;
+        const double span = *sample.timestampUnixSeconds - *left->timestampUnixSeconds;
+        if (span <= 0 || span > limit || sample.elapsedSeconds - left->elapsedSeconds != span) {
+            previousSpan = 0;
+            return;
+        }
+        const int from = *(left->*field), to = *(sample.*field);
+        const double slope = (to - from) / span;
+        // PCHIP weighted harmonic mean at a shared observation. At a turn,
+        // plateau or missing neighbor use a horizontal tangent.
+        double tangent = 0.0;
+        if (previousSpan > 0 && previousSlope * slope > 0) {
+            const double w1 = 2 * span + previousSpan, w2 = span + 2 * previousSpan;
+            tangent = (w1 + w2) / (w1 / previousSlope + w2 / slope);
+        }
+        if (previousSpan > 1) gaps.back().endSlope = tangent;
+        if (span > 1) {
+            gaps.push_back({*left->timestampUnixSeconds - startUnix, *sample.timestampUnixSeconds - startUnix,
+                            from, to, tangent, 0.0});
+        }
+        previousSpan = span;
+        previousSlope = slope;
+    }
+};
+
+void collectSensorGaps(SessionData &data, double startUnix,
+                       const std::vector<rto::fit::FITRawEvent> &events,
+                       const std::vector<const FITRawSession *> &sessions) {
+    SensorTrack heartRate, power;
+    auto event = events.begin();
+    auto session = sessions.begin();
+    bool stopped = false;
+    for (auto it = data.samples.begin(); it != data.samples.end(); ++it) {
+        const double timestamp = *it->timestampUnixSeconds - kFITUnixEpochOffsetSeconds;
+        while (event != events.end() && event->timestamp.value_or(0) <= timestamp) {
+            if (event->timestamp && (event->isTimerStart() || event->isTimerStop())) {
+                stopped = event->isTimerStop();
+                heartRate = power = {};
+            }
+            ++event;
+        }
+        while (session != sessions.end() && *(*session)->startTime <= timestamp) {
+            heartRate = power = {};
+            ++session;
+        }
+        if (stopped) continue;
+        // Conflicting records at one timestamp have no unambiguous endpoint.
+        if ((it != data.samples.begin() && (it - 1)->timestampUnixSeconds == it->timestampUnixSeconds)
+            || (it + 1 != data.samples.end() && (it + 1)->timestampUnixSeconds == it->timestampUnixSeconds)) {
+            heartRate = power = {};
+            continue;
+        }
+        if (it->heartRate == 0) heartRate = {};
+        else heartRate.observe(*it, &Sample::heartRate, startUnix, 10.0, data.heartRateGaps);
+        power.observe(*it, &Sample::powerWatts, startUnix, 3.0, data.powerGaps);
+    }
+}
 
 void collectPauseReadings(SessionData &data, double startUnixSeconds) {
     const auto &samples = data.samples;
@@ -1174,13 +1251,13 @@ SessionData makeSessionData(FITParseResult result) {
 
     recoverMissingTimerPrefix(result, records);
     const TimerTimeline timeline(activityStartTimestamp(result, *records.front().timestamp), result.events);
-    auto altitudeEvents = result.events;
-    std::stable_sort(altitudeEvents.begin(), altitudeEvents.end(), [](const auto &lhs, const auto &rhs) {
+    auto sortedEvents = result.events;
+    std::stable_sort(sortedEvents.begin(), sortedEvents.end(), [](const auto &lhs, const auto &rhs) {
         return lhs.timestamp.value_or(0) < rhs.timestamp.value_or(0);
     });
     std::vector<std::uint32_t> altitudeSegmentStarts;
     bool waitingForAltitudeResume = false;
-    for (const auto &event : altitudeEvents) {
+    for (const auto &event : sortedEvents) {
         if (!event.timestamp) continue;
         if (event.isTimerStop()) {
             waitingForAltitudeResume = true;
@@ -1215,7 +1292,9 @@ SessionData makeSessionData(FITParseResult result) {
         if (last != data.samples.rend()) lastRecordedUnixSeconds = last->timestampUnixSeconds;
     }
     data.timerPauses = timeline.pausesThrough(lastRecordTimestamp, lastRecordedUnixSeconds);
-    collectPauseReadings(data, kFITUnixEpochOffsetSeconds + timeline.activityStartTimestamp());
+    const double startUnix = kFITUnixEpochOffsetSeconds + timeline.activityStartTimestamp();
+    collectPauseReadings(data, startUnix);
+    collectSensorGaps(data, startUnix, sortedEvents, sportSessions);
     if (*records.front().timestamp > timeline.activityStartTimestamp()
         && data.samples.front().elapsedSeconds > 0.0) {
         Sample start = data.samples.front();
@@ -2907,6 +2986,18 @@ void writeCommonSnapshotFields(Snapshot *snapshot, const ResolvedSample &sample,
     }
 }
 
+void fillSensorGap(const std::vector<SensorGap> &gaps, double wall, double duration,
+                   std::optional<int> &reading) noexcept {
+    const auto it = std::lower_bound(gaps.begin(), gaps.end(), wall,
+        [](const SensorGap &gap, double time) { return gap.endWall < time; });
+    if (it == gaps.end() || wall <= it->beginWall || wall >= it->endWall || it->endWall > duration) return;
+    const double span = it->endWall - it->beginWall;
+    const double x = (wall - it->beginWall) / span;
+    const double value = it->from + (it->to - it->from) * (x * x * (3 - 2 * x))
+        + span * x * (1 - x) * ((1 - x) * it->beginSlope - x * it->endSlope);
+    reading = static_cast<int>(std::lround(value));
+}
+
 void applyPauseReading(const SessionData &data, double wall, ResolvedSample &out) noexcept {
     const auto &readings = data.pauseReadings;
     if (readings.empty() || out.isRecordingGap) return;
@@ -2990,7 +3081,12 @@ bool sampleSnapshot(const RTOTelemetrySession *session, double elapsedSeconds,
     initializeSnapshot(outSnapshot, version);
     const double elapsed = std::clamp(elapsedSeconds, 0.0, session->data.durationSeconds);
     ResolvedSample sample = resolveAt(session->data, elapsed);
-    if (wallSeconds) applyPauseReading(session->data, *wallSeconds, sample);
+    if (wallSeconds && !sample.isRecordingGap) {
+        const auto &data = session->data;
+        fillSensorGap(data.heartRateGaps, *wallSeconds, data.wallDurationSeconds, sample.heartRate);
+        fillSensorGap(data.powerGaps, *wallSeconds, data.wallDurationSeconds, sample.powerWatts);
+        applyPauseReading(data, *wallSeconds, sample);
+    }
     std::uint64_t validFields = 0;
     writeCommonSnapshotFields(outSnapshot, sample, validFields);
 

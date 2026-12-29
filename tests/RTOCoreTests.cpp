@@ -1192,6 +1192,108 @@ void checkMappedPauseReadings() {
     rto_session_release_v1(session);
 }
 
+void checkMappedSensorGaps() {
+    enum class Missing { records, both, heartRate, power, paused, trend, edges, steady, duplicate };
+    const auto makeSession = [](unsigned span, Missing kind) {
+        std::vector<std::uint8_t> data;
+        appendRecordDefinition(data, {
+            {253,4,6}, {0,4,0x85}, {1,4,0x85}, {2,2,4}, {3,1,2}, {4,1,2},
+            {5,4,6}, {6,4,6}, {7,2,4}, {13,1,1}});
+        appendPauseEventDefinition(data);
+        appendTimerEvent(data, 1000, 0);
+        if (kind == Missing::paused) {
+            appendTimerEvent(data, 1060, 1);
+            appendTimerEvent(data, 1061, 0);
+        }
+        for (unsigned t = 0; t <= 120; ++t) {
+            const bool gap = t > 59 && t < 59 + span;
+            if (gap && (kind == Missing::records || kind == Missing::paused)) continue;
+            std::uint8_t hr = t <= 59 ? 155 : 130;
+            std::uint16_t power = t <= 59 ? 270 : 0;
+            if (kind == Missing::steady) {
+                hr = 155;
+                power = 0;
+            }
+            if (kind == Missing::trend && t < 59) hr = 160;
+            if (kind == Missing::edges) {
+                if (t < 3 || t > 117) {
+                    hr = 255;
+                    power = 65535;
+                }
+            } else if (gap) {
+                if (kind != Missing::power) hr = 255;
+                if (kind != Missing::heartRate) power = 65535;
+            }
+            appendSparseFullRecord(data, 1000 + t, 1000000, 1200000, 3000,
+                hr, 80, t * 300, 3000, power, 20);
+            if (kind == Missing::duplicate && t == 59) {
+                appendSparseFullRecord(data, 1000 + t, 1000000, 1200000, 3000,
+                    150, 80, t * 300, 3000, 260, 20);
+            }
+        }
+        const auto bytes = makeFIT(data);
+        auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+        assert(session);
+        return session;
+    };
+
+    for (auto kind : {Missing::records, Missing::both, Missing::heartRate, Missing::power, Missing::edges}) {
+        for (unsigned span : {1U, 2U, 3U, 4U, 6U, 10U, 11U}) {
+            auto *session = makeSession(span, kind);
+            // Query backwards at video frame times, including the original endpoints.
+            for (int frame = 120 * 30; frame >= 0; --frame) {
+                const double t = frame / 30.0;
+                RTOTelemetrySnapshotV7 actual{}, expected{};
+                assert(rto_session_sample_mapped_v7(session, t, t, &actual, nullptr));
+                assert(rto_session_sample_v7(session, t, &expected, nullptr));
+                if (kind != Missing::edges && span > 1 && t > 59 && t < 59 + span) {
+                    const double x = (t - 59) / span;
+                    const double weight = x * x * (3 - 2 * x);
+                    if (kind != Missing::power && span <= 10) {
+                        expected.heart_rate_bpm = static_cast<int>(std::lround(155 - 25 * weight));
+                        expected.valid_fields |= RTO_VALID_HEART_RATE_BPM;
+                    }
+                    if (kind != Missing::heartRate && span <= 3) {
+                        expected.power_watts = static_cast<int>(std::lround(270 - 270 * weight));
+                        expected.valid_fields |= RTO_VALID_POWER_WATTS;
+                    }
+                }
+                assert(std::memcmp(&actual, &expected, sizeof(actual)) == 0);
+            }
+            rto_session_release_v1(session);
+        }
+    }
+
+    // The preceding downward slope contributes to the curve, but the flat
+    // right neighbor stops it at 130. A short stop must break both channels.
+    auto *trend = makeSession(6, Missing::trend);
+    auto *paused = makeSession(3, Missing::paused);
+    RTOTelemetrySnapshotV7 out{};
+    assert(rto_session_sample_mapped_v7(trend, 62, 62, &out, nullptr));
+    assert(out.heart_rate_bpm == 139);
+    for (double wall : {60.5, 59.75, 61.5, 60.0, 61.0}) {
+        const double active = wall - std::clamp(wall - 60.0, 0.0, 1.0);
+        assert(rto_session_sample_mapped_v7(paused, active, wall, &out, nullptr));
+        assert(out.heart_rate_bpm == 155 && out.power_watts == 270);
+    }
+    rto_session_release_v1(trend);
+    rto_session_release_v1(paused);
+
+    auto *steady = makeSession(3, Missing::steady);
+    auto *duplicate = makeSession(3, Missing::duplicate);
+    for (double t : {60.0, 61.5, 60.25, 61.0, 60.0}) {
+        assert(rto_session_sample_mapped_v7(steady, t, t, &out, nullptr));
+        assert((out.valid_fields & RTO_VALID_HEART_RATE_BPM) && out.heart_rate_bpm == 155);
+        assert((out.valid_fields & RTO_VALID_POWER_WATTS) && out.power_watts == 0);
+        RTOTelemetrySnapshotV7 original{};
+        assert(rto_session_sample_mapped_v7(duplicate, t, t, &out, nullptr));
+        assert(rto_session_sample_v7(duplicate, t, &original, nullptr));
+        assert(std::memcmp(&out, &original, sizeof(out)) == 0);
+    }
+    rto_session_release_v1(steady);
+    rto_session_release_v1(duplicate);
+}
+
 void checkSparseTimerPauseBoundaries() {
     for (const bool withLap : {false, true}) {
         const auto bytes = makeSummaryAfterResumeFIT(withLap);
@@ -3128,6 +3230,7 @@ int main(int argc, char *argv[]) {
     checkRecordingGapValidity();
     checkLongTimerPauseIsNotRecordingGap();
     checkMappedPauseReadings();
+    checkMappedSensorGaps();
     checkFractionalCadenceParity();
     checkCadenceDropoutEndpoints();
     checkMissingFieldAvailabilityAndAltitudeValidity();
