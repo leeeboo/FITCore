@@ -104,6 +104,8 @@ struct FITParseResult {
     std::optional<std::uint8_t> fileType;
     std::size_t fileIDCount = 0;
     std::size_t lapMessageCount = 0;
+    bool hasSetMessages = false;
+    bool hasRecordCalories = false;
     FITWeatherReadings weatherTemperatures;
     FITWeatherReadings weatherHumidities;
 };

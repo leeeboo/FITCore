@@ -927,11 +927,11 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
     points = std::move(merged);
 }
 
-bool hasDuplicateCorosStrengthLap(const FITParseResult &result,
-                                 const TimerTimeline &timeline) noexcept {
-    // Count even discarded lap messages. A third, incomplete lap may be a rest interval.
+bool isCorosStrengthSession(const FITParseResult &result, const TimerTimeline &timeline,
+                            std::size_t lapCount) noexcept {
+    // Count even discarded lap messages. An incomplete lap may be a rest interval.
     if (!result.hasCorosFileID || result.fileIDCount != 1 || result.fileType != kFITFileActivity
-        || result.sessions.size() != 1 || result.lapMessageCount != 2 || result.laps.size() != 2) return false;
+        || result.sessions.size() != 1 || result.lapMessageCount != lapCount || result.laps.size() != lapCount) return false;
     const auto &session = result.sessions.front();
     if (session.sport != kFITSportTraining || session.subSport != kFITSubSportStrengthTraining
         || session.totalDistanceMeters || session.totalCalories.value_or(0) <= 0
@@ -943,18 +943,81 @@ bool hasDuplicateCorosStrengthLap(const FITParseResult &result,
         || result.records.back().timestamp != session.timestamp) return false;
 
     return std::all_of(result.laps.begin(), result.laps.end(), [&](const FITRawLap &lap) {
-        return lap.sport == session.sport && lap.subSport == session.subSport && !lap.totalDistanceMeters
-            && lap.startTime == session.startTime && lap.timestamp == session.timestamp
+        return lap.sport == session.sport && lap.subSport == session.subSport && !lap.totalDistanceMeters;
+    });
+}
+
+bool hasDuplicateCorosStrengthLap(const FITParseResult &result,
+                                 const TimerTimeline &timeline) noexcept {
+    if (!isCorosStrengthSession(result, timeline, 2)) return false;
+    const auto &session = result.sessions.front();
+    return std::all_of(result.laps.begin(), result.laps.end(), [&](const FITRawLap &lap) {
+        return lap.startTime == session.startTime && lap.timestamp == session.timestamp
             && lap.totalTimerTimeSeconds == session.totalTimerTimeSeconds
             && lap.totalElapsedTimeSeconds == session.totalElapsedTimeSeconds
             && lap.totalCalories == session.totalCalories;
     });
 }
 
+bool hasDuplicateCorosStrengthGroups(const FITParseResult &result,
+                                    const TimerTimeline &timeline) noexcept {
+    if (!isCorosStrengthSession(result, timeline, 8) || result.hasSetMessages || result.hasRecordCalories)
+        return false;
+    const auto &session = result.sessions.front();
+    const auto &laps = result.laps;
+    if (result.events.size() != 2 || !result.events.front().isTimerStart() || !result.events.back().isTimerStop()
+        || result.events.front().timestamp != session.startTime || result.events.back().timestamp != session.timestamp
+        || laps[0].startTime != session.startTime || laps[1].timestamp != laps[4].startTime
+        || laps[5].timestamp != session.timestamp
+        || std::any_of(result.records.begin(), result.records.end(),
+                       [](const FITRawRecord &record) { return record.distanceMeters.has_value(); })) return false;
+
+    // Absolute timestamps are whole seconds. Independently verify the FIT
+    // millisecond timers below, without accepting a one-tick discrepancy.
+    const auto continuous = [](const auto &interval) {
+        return interval.startTime && interval.timestamp && *interval.startTime < *interval.timestamp
+            && interval.totalTimerTimeSeconds.value_or(0) > 0
+            && interval.totalTimerTimeSeconds == interval.totalElapsedTimeSeconds
+            && std::abs(*interval.totalTimerTimeSeconds - (*interval.timestamp - *interval.startTime)) < 1.0;
+    };
+    if (!continuous(session) || !std::all_of(laps.begin(), laps.end(), continuous)) return false;
+
+    // In FIT file order each work/rest pair is followed by the same work
+    // shifted to end with the rest, then an exact repeat of that rest.
+    double seconds = 0.0;
+    int calories = 0;
+    for (std::size_t i : {0u, 4u}) {
+        const auto &work = laps[i];
+        const auto &rest = laps[i + 1];
+        const auto &shifted = laps[i + 2];
+        const auto &repeatedRest = laps[i + 3];
+        if (work.timestamp != rest.startTime || shifted.timestamp != rest.timestamp
+            || !(work.startTime < shifted.startTime && shifted.startTime < work.timestamp)
+            || work.totalTimerTimeSeconds != shifted.totalTimerTimeSeconds
+            || work.totalCalories.value_or(0) <= 0 || work.totalCalories != shifted.totalCalories
+            || rest.totalCalories || repeatedRest.totalCalories
+            || rest.startTime != repeatedRest.startTime || rest.timestamp != repeatedRest.timestamp
+            || rest.totalTimerTimeSeconds != repeatedRest.totalTimerTimeSeconds) return false;
+        seconds += *work.totalTimerTimeSeconds + *rest.totalTimerTimeSeconds;
+        calories += *work.totalCalories;
+    }
+    return calories == session.totalCalories && std::abs(seconds - *session.totalTimerTimeSeconds) < 0.000001;
+}
+
 std::vector<CaloriePoint> makeCaloriePoints(const FITParseResult &result,
                                            const TimerTimeline &timeline,
                                            const std::vector<SessionWindow> &windows,
                                            double recordEnd) {
+    if (hasDuplicateCorosStrengthGroups(result, timeline)) {
+        // Anchor both sides of each rest to the same total. The two work
+        // intervals account for every calorie in the session.
+        const auto &laps = result.laps;
+        const double first = *laps[0].totalCalories;
+        const double total = first + *laps[4].totalCalories;
+        return {{0.0, 0.0}, {timeline.elapsedAt(*laps[0].timestamp), first},
+                {timeline.elapsedAt(*laps[1].timestamp), first}, {timeline.elapsedAt(*laps[4].timestamp), total},
+                {timeline.elapsedAt(*laps[5].timestamp), total}};
+    }
     std::vector<CaloriePoint> points{{0.0, 0.0}};
     std::vector<std::pair<std::size_t, const FITRawLap *>> sortedLaps;
     // Only the calorie curve sees a single lap. Keep the raw laps for all other anchors.

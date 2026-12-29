@@ -21,6 +21,7 @@ constexpr std::uint16_t kEventMessage = 21;
 constexpr std::uint16_t kRecordMessage = 20;
 constexpr std::uint16_t kSessionMessage = 18;
 constexpr std::uint16_t kLapMessage = 19;
+constexpr std::uint16_t kSetMessage = 225;
 constexpr std::uint16_t kWeatherConditionsMessage = 128;
 constexpr std::uint16_t kDeveloperFieldDescriptionMessage = 206;
 constexpr std::uint16_t kDeveloperDataIDMessage = 207;
@@ -71,6 +72,7 @@ struct ParsedMessage {
     std::optional<std::int32_t> deviceUTCOffsetSeconds;
     std::optional<std::uint16_t> fileManufacturer;
     std::optional<std::uint8_t> fileType;
+    bool hasRecordCalories = false;
     FITRawRecord record;
     bool currentWeather = true;
     std::optional<std::uint32_t> observedAt;
@@ -437,6 +439,9 @@ ParsedMessage parseDataMessage(
             case 13:
                 parsed.record.temperatureCelsius = exactInteger<std::int8_t>(*value, fieldOffset);
                 break;
+            case 33:
+                parsed.hasRecordCalories = true;
+                break;
             case 39:
                 parsed.record.verticalOscillationCentimeters = *value / 100.0;
                 break;
@@ -647,6 +652,7 @@ void appendMessage(
         break;
     }
     case kRecordMessage:
+        if (parsed.hasRecordCalories) result.hasRecordCalories = true;
         if (parsed.record.hasTelemetryPayload()) {
             result.records.push_back(parsed.record);
         }
@@ -658,6 +664,9 @@ void appendMessage(
         break;
     case kSessionMessage:
         result.sessions.push_back(parsed.session);
+        break;
+    case kSetMessage:
+        result.hasSetMessages = true;
         break;
     case kLapMessage:
         ++result.lapMessageCount;
