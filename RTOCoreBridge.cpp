@@ -888,6 +888,15 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
             if (tailGap > 0.001) cumulative += remainder * (tailGap / missingDuration);
         }
         appendCaloriePoint(merged, {window.endElapsed, cumulative});
+        // The last lap timer can end slightly after the session timer. If
+        // the session already filled that tail, appending the same lap below
+        // would count it twice. Keep every point through the session end.
+        const bool filledTail = tailGap > 0.001 && sessionCalories && *sessionCalories > reported;
+        if (filledTail && &window == &windows.back() && lap != laps.end() && std::next(lap) == laps.end()
+            && lap->calories.value_or(0) > 0 && lap->startElapsed
+            && *lap->startElapsed >= window.startElapsed && *lap->startElapsed < window.endElapsed) {
+            ++lap;
+        }
     }
     if (!reconciled) return;
     for (; lap != laps.end(); ++lap) appendReported(*lap);

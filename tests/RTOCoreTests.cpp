@@ -1947,6 +1947,73 @@ void checkLapCaloriesAndSessionFallback() {
     }
 }
 
+void checkTrailingLapCalories() {
+    // The record clock reaches 32 s. The session timer can finish slightly
+    // earlier than the last lap timer, even with exactly matching totals.
+    const auto makeSession = [](std::uint32_t timerMs, std::uint16_t total,
+                                std::uint32_t lastStart, std::uint16_t lastCalories) {
+        std::vector<std::uint8_t> bytes;
+        appendRecordDefinition(bytes, {{253, 4, 6}});
+        appendPauseSessionDefinition(bytes);
+        appendLapSummaryDefinition(bytes, 3);
+        for (unsigned t = 0; t <= 32; ++t) appendTimestampOnlyRecord(bytes, 1000 + t);
+        if (lastStart) {
+            appendLapSummary(bytes, 3, 1008, 1000, 8000, 8000, 0, 4);
+            appendLapSummary(bytes, 3, 1016, 1008, 8000, 8000, 0, 26);
+        }
+        const auto lastMs = (32 - lastStart) * 1000;
+        appendLapSummary(bytes, 3, 1032, 1000 + lastStart, lastMs, lastMs, 0, lastCalories);
+        appendLapSummary(bytes, 2, 1032, 1000, 32000, timerMs, 0, total);
+        const auto fit = makeFIT(bytes);
+        auto *session = rto_session_create_from_bytes_v1(fit.data(), fit.size(), nullptr);
+        assert(session && rto_session_duration_v1(session) == 32);
+        return session;
+    };
+    const auto check = [](const RTOTelemetrySession *session, double t, double expected) {
+        RTOTelemetrySnapshotV7 sample{};
+        assert(rto_session_sample_mapped_v7(session, t, t, &sample, nullptr));
+        assert(sample.valid_fields & RTO_VALID_TOTAL_CALORIES);
+        assert(std::abs(sample.total_calories - expected) < 0.000001);
+    };
+    for (auto ms : {32000U, 31999U, 31500U, 30100U}) {
+        const double end = ms / 1000.0;
+        auto *single = makeSession(ms, 50, 0, 50);
+        auto *split = makeSession(ms, 50, 16, 20);
+        for (int frame = 32 * 30; frame >= 0; --frame) {
+            const double t = std::min(frame / 30.0, end);
+            check(single, frame / 30.0, 50 * t / end);
+            check(split, frame / 30.0, t <= 8 ? t / 2 : t <= 16 ? 4 + 26 * (t - 8) / 8
+                                                               : 30 + 20 * (t - 16) / (end - 16));
+        }
+        check(split, end, 50);
+        rto_session_release_v1(single);
+        rto_session_release_v1(split);
+    }
+    // The summary is not a ceiling for complete, normally timed laps.
+    auto *complete = makeSession(32000, 49, 16, 20);
+    check(complete, 16, 30);
+    check(complete, 24, 40);
+    check(complete, 32, 50);
+    rto_session_release_v1(complete);
+    // A rounded total still covers the tail when the lap ends late.
+    auto *rounded = makeSession(31500, 49, 16, 20);
+    check(rounded, 16, 30);
+    check(rounded, 31.5, 49);
+    check(rounded, 32, 49);
+    rto_session_release_v1(rounded);
+    // A separate lap starting at the session boundary is not covered.
+    auto *outside = makeSession(24000, 40, 24, 20);
+    check(outside, 24, 40);
+    check(outside, 32, 60);
+    rto_session_release_v1(outside);
+    // No positive supplement means the reported last lap must still count.
+    for (const std::uint16_t total : std::array<std::uint16_t, 3>{0xffff, 30, 25}) {
+        auto *session = makeSession(31500, total, 16, 20);
+        check(session, 32, 50);
+        rto_session_release_v1(session);
+    }
+}
+
 void checkPartialLapCaloriesUseSessionTotals() {
     for (const auto mode : {"first", "middle", "last", "duplicate", "contained"}) {
         std::vector<std::uint8_t> bytes;
@@ -3170,6 +3237,7 @@ int main(int argc, char *argv[]) {
     checkSeriesParityRegressions();
     checkSparseTimerPauseBoundaries();
     checkTerminalTimerPauseBoundaries();
+    checkTrailingLapCalories();
     checkPartialLapCaloriesUseSessionTotals();
     checkMultiSessionDistanceTotals();
     checkLongitudeInterpolationAcrossDateLine();
