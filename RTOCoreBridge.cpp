@@ -43,7 +43,10 @@ constexpr std::size_t kMaximumResampledSampleCount = 250'001U;
 // elapsed time; a longer record gap is missing telemetry, not a pause.
 constexpr double kMaximumInterpolationGap = 30.0;
 constexpr double kFITUnixEpochOffsetSeconds = 631'065'600.0;
+constexpr std::uint8_t kFITFileActivity = 4;
 constexpr std::uint8_t kFITSportCycling = 2;
+constexpr std::uint8_t kFITSportTraining = 10;
+constexpr std::uint8_t kFITSubSportStrengthTraining = 20;
 constexpr std::uint8_t kFITSportEBiking = 21;
 constexpr double kMinimumSpeedDerivationSegmentSeconds = 0.5;
 constexpr double kMinimumMovingSpeedMetersPerSecond = 0.3;
@@ -924,14 +927,40 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
     points = std::move(merged);
 }
 
+bool hasDuplicateCorosStrengthLap(const FITParseResult &result,
+                                 const TimerTimeline &timeline) noexcept {
+    // Count even discarded lap messages. A third, incomplete lap may be a rest interval.
+    if (!result.hasCorosFileID || result.fileIDCount != 1 || result.fileType != kFITFileActivity
+        || result.sessions.size() != 1 || result.lapMessageCount != 2 || result.laps.size() != 2) return false;
+    const auto &session = result.sessions.front();
+    if (session.sport != kFITSportTraining || session.subSport != kFITSubSportStrengthTraining
+        || session.totalDistanceMeters || session.totalCalories.value_or(0) <= 0
+        || session.totalTimerTimeSeconds.value_or(0) <= 0
+        || session.totalElapsedTimeSeconds.value_or(0) < *session.totalTimerTimeSeconds
+        || session.startTime != timeline.activityStartTimestamp() || !session.timestamp
+        || *session.timestamp <= *session.startTime || result.records.empty()
+        || result.records.front().timestamp != session.startTime
+        || result.records.back().timestamp != session.timestamp) return false;
+
+    return std::all_of(result.laps.begin(), result.laps.end(), [&](const FITRawLap &lap) {
+        return lap.sport == session.sport && lap.subSport == session.subSport && !lap.totalDistanceMeters
+            && lap.startTime == session.startTime && lap.timestamp == session.timestamp
+            && lap.totalTimerTimeSeconds == session.totalTimerTimeSeconds
+            && lap.totalElapsedTimeSeconds == session.totalElapsedTimeSeconds
+            && lap.totalCalories == session.totalCalories;
+    });
+}
+
 std::vector<CaloriePoint> makeCaloriePoints(const FITParseResult &result,
                                            const TimerTimeline &timeline,
                                            const std::vector<SessionWindow> &windows,
                                            double recordEnd) {
     std::vector<CaloriePoint> points{{0.0, 0.0}};
     std::vector<std::pair<std::size_t, const FITRawLap *>> sortedLaps;
-    sortedLaps.reserve(result.laps.size());
-    for (std::size_t index = 0; index < result.laps.size(); ++index) {
+    // Only the calorie curve sees a single lap. Keep the raw laps for all other anchors.
+    const auto count = hasDuplicateCorosStrengthLap(result, timeline) ? 1 : result.laps.size();
+    sortedLaps.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
         sortedLaps.emplace_back(index, &result.laps[index]);
     }
     std::stable_sort(sortedLaps.begin(), sortedLaps.end(), [](const auto &lhs, const auto &rhs) {

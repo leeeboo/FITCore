@@ -70,6 +70,7 @@ struct ParsedMessage {
     std::optional<std::uint32_t> localTimestamp;
     std::optional<std::int32_t> deviceUTCOffsetSeconds;
     std::optional<std::uint16_t> fileManufacturer;
+    std::optional<std::uint8_t> fileType;
     FITRawRecord record;
     bool currentWeather = true;
     std::optional<std::uint32_t> observedAt;
@@ -389,6 +390,7 @@ ParsedMessage parseDataMessage(
             }
             break;
         case kFileIDMessage:
+            if (field.number == 0 && field.baseType == 0 && bytes.size == 1) parsed.fileType = bytes.data[0];
             if (field.number == 1) {
                 parsed.fileManufacturer = exactInteger<std::uint16_t>(*value, fieldOffset);
             }
@@ -484,6 +486,9 @@ ParsedMessage parseDataMessage(
             case 5:
                 parsed.session.sport = exactInteger<std::uint8_t>(*value, fieldOffset);
                 break;
+            case 6:
+                if (field.baseType == 0 && bytes.size == 1) parsed.session.subSport = bytes.data[0];
+                break;
             case 2:
                 parsed.session.startTime = exactInteger<std::uint32_t>(*value, fieldOffset);
                 break;
@@ -505,6 +510,12 @@ ParsedMessage parseDataMessage(
             break;
         case kLapMessage:
             switch (field.number) {
+            case 25:
+                if (field.baseType == 0 && bytes.size == 1) parsed.lap.sport = bytes.data[0];
+                break;
+            case 39:
+                if (field.baseType == 0 && bytes.size == 1) parsed.lap.subSport = bytes.data[0];
+                break;
             case 2:
                 parsed.lap.startTime = exactInteger<std::uint32_t>(*value, fieldOffset);
                 break;
@@ -622,6 +633,8 @@ void appendMessage(
         }
         break;
     case kFileIDMessage:
+        ++result.fileIDCount;
+        result.fileType = parsed.fileType;
         result.hasCorosFileID = result.hasCorosFileID || parsed.fileManufacturer == kCorosManufacturerID;
         break;
     case kWeatherConditionsMessage: {
@@ -647,6 +660,7 @@ void appendMessage(
         result.sessions.push_back(parsed.session);
         break;
     case kLapMessage:
+        ++result.lapMessageCount;
         if (parsed.lap.timestamp || parsed.lap.totalCalories) {
             result.laps.push_back(parsed.lap);
         }

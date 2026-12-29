@@ -71,6 +71,7 @@ struct FITRawEvent {
 
 struct FITRawSession {
     std::optional<std::uint8_t> sport;
+    std::optional<std::uint8_t> subSport;
     std::optional<std::uint32_t> timestamp;
     std::optional<std::uint32_t> startTime;
     std::optional<double> totalElapsedTimeSeconds;
@@ -80,6 +81,8 @@ struct FITRawSession {
 };
 
 struct FITRawLap {
+    std::optional<std::uint8_t> sport;
+    std::optional<std::uint8_t> subSport;
     std::optional<std::uint32_t> timestamp;
     std::optional<std::uint32_t> startTime;
     std::optional<double> totalElapsedTimeSeconds;
@@ -98,6 +101,9 @@ struct FITParseResult {
     std::vector<FITRawSession> sessions;
     std::vector<FITRawLap> laps;
     bool hasCorosFileID = false;
+    std::optional<std::uint8_t> fileType;
+    std::size_t fileIDCount = 0;
+    std::size_t lapMessageCount = 0;
     FITWeatherReadings weatherTemperatures;
     FITWeatherReadings weatherHumidities;
 };

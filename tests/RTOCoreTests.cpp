@@ -2071,6 +2071,159 @@ void checkPartialLapCalorieOverlap() {
     rto_session_release_v1(complete);
 }
 
+void checkCorosDuplicateStrengthCalories() {
+    struct Summary {
+        std::uint32_t start = 1000, end = 1032, elapsed = 32000, timer = 32000;
+        std::uint16_t calories = 40;
+        std::uint8_t sport = 10, subSport = 20;
+        std::uint32_t distance = UINT32_MAX;
+    };
+    struct Activity {
+        Summary session;
+        std::vector<Summary> laps{{}, {}};
+        std::uint16_t manufacturer = 294;
+        std::uint8_t fileType = 4;
+        bool extraSession = false, extraFileID = false, pause = false;
+        std::uint32_t last = 1032;
+    };
+    const auto check = [](const Activity &a, double expected, bool checkCurve = false) {
+        std::vector<std::uint8_t> bytes{0x44, 0, 0, 0, 0, 2, 0, 1, 0, 1, 2, 0x84, 4, a.fileType};
+        appendUInt16(bytes, a.manufacturer);
+        if (a.extraFileID) bytes.insert(bytes.end(), {4, 4, 1, 0});
+        appendRecordDefinition(bytes, {{253, 4, 6}});
+        if (a.pause) {
+            appendPauseEventDefinition(bytes);
+            appendTimerEvent(bytes, 1000, 0);
+            appendTimerEvent(bytes, 1008, 1);
+            appendTimerEvent(bytes, 1018, 0);
+        }
+        for (unsigned time = 1000; time <= a.last; ++time) {
+            if (!a.pause || time <= 1008 || time >= 1018) appendTimestampOnlyRecord(bytes, time);
+        }
+        // Both session and lap explicitly identify training / strength training.
+        bytes.insert(bytes.end(), {0x42, 0, 0, 18, 0, 8, 253, 4, 6, 2, 4, 6, 7, 4, 6,
+                                   8, 4, 6, 9, 4, 6, 11, 2, 4, 5, 1, 0, 6, 1, 0,
+                                   0x43, 0, 0, 19, 0, 8, 253, 4, 6, 2, 4, 6, 7, 4, 6,
+                                   8, 4, 6, 9, 4, 6, 11, 2, 4, 25, 1, 0, 39, 1, 0});
+        const auto add = [&](std::uint8_t type, const Summary &s) {
+            appendLapSummary(bytes, type, s.end, s.start, s.elapsed, s.timer, s.distance, s.calories);
+            bytes.insert(bytes.end(), {s.sport, s.subSport});
+        };
+        for (const auto &lap : a.laps) add(3, lap);
+        add(2, a.session);
+        if (a.extraSession) add(2, a.session);
+        const auto fit = makeFIT(bytes);
+        auto *session = rto_session_create_from_bytes_v1(fit.data(), fit.size(), nullptr);
+        assert(session);
+        const auto expect = [&](double active, double wall, double calories) {
+            RTOTelemetrySnapshotV7 sample{};
+            assert(rto_session_sample_mapped_v7(session, active, wall, &sample, nullptr));
+            assert(sample.valid_fields & RTO_VALID_TOTAL_CALORIES);
+            assert(std::abs(sample.total_calories - calories) < 0.000001);
+        };
+        expect(rto_session_duration_v1(session), rto_session_wall_duration_v1(session), expected);
+        if (checkCurve) {
+            assert(rto_session_duration_v1(session) == 32);
+            expect(0, 0, 0);
+            expect(8, 8, 10);
+            if (a.pause) expect(8, 17.5, 10);
+            expect(16.5, a.pause ? 26.5 : 16.5, 20.625);
+            for (std::size_t i = 0; i < rto_series_sample_count_v1(session); ++i) {
+                RTOCoreSampleV1 stored{};
+                assert(rto_series_copy_sample_v1(session, i, &stored));
+                const auto &s = stored.telemetry;
+                assert(s.valid_fields & RTO_VALID_TOTAL_CALORIES);
+                assert(std::abs(s.total_calories - 40 * s.elapsed_seconds / 32) < 0.000001);
+            }
+        }
+        rto_session_release_v1(session);
+    };
+
+    check({}, 40, true);
+    Activity paused;
+    paused.pause = true;
+    paused.last = paused.session.end = 1042;
+    paused.session.elapsed = 42000;
+    paused.laps.assign(2, paused.session);
+    check(paused, 40, true);
+
+    Activity other;
+    other.manufacturer = 1;
+    check(other, 80);
+    other = {};
+    other.fileType = 5;
+    check(other, 80);
+    other = {};
+    other.extraFileID = true;
+    check(other, 80);
+    other = {};
+    other.extraSession = true;
+    check(other, 80);
+    other = {};
+    other.last = 1033;
+    check(other, 80);
+    // Even identical, full-length laps must be left alone in other activities.
+    for (const auto &classification : {std::pair{1, 0}, std::pair{2, 0}, std::pair{10, 26},
+                                       std::pair{10, 255}, std::pair{1, 20}}) {
+        Activity differentSport;
+        differentSport.session.sport = static_cast<std::uint8_t>(classification.first);
+        differentSport.session.subSport = static_cast<std::uint8_t>(classification.second);
+        differentSport.laps.assign(2, differentSport.session);
+        check(differentSport, 80);
+    }
+    for (auto field : {&Summary::timer, &Summary::elapsed}) {
+        Activity missing;
+        missing.session.*field = UINT32_MAX;
+        missing.laps.assign(2, missing.session);
+        check(missing, 80);
+    }
+    Activity zero;
+    zero.session.calories = 0;
+    zero.laps.assign(2, zero.session);
+    check(zero, 0);
+
+    for (auto index : {0, 1, 2}) {
+        Activity changed;
+        auto &summary = index == 2 ? changed.session : changed.laps[index];
+        summary.subSport = 0xFF;
+        check(changed, 80);
+        summary = {};
+        summary.sport = 1;
+        check(changed, 80);
+        summary = {};
+        summary.start = index == 2 ? 1001 : 999;
+        check(changed, 80);
+        summary = {};
+        summary.end = 1031;
+        check(changed, 80);
+        summary = {};
+        summary.elapsed = 31999;
+        check(changed, 80);
+        summary = {};
+        summary.timer = index == 2 ? 32001 : 31999;
+        check(changed, 80);
+        summary = {};
+        summary.distance = 100;
+        check(changed, 80);
+        summary = {};
+        summary.calories = 39;
+        check(changed, index == 2 ? 80 : 79);
+        summary.calories = 0;
+        check(changed, index == 2 ? 80 : 40);
+        summary.calories = 0xFFFF;
+        check(changed, index == 2 ? 80 : 40);
+    }
+    Activity groups;
+    groups.laps = {{1000, 1016, 16000, 16000, 12}, {1016, 1032, 16000, 16000, 28}};
+    check(groups, 40);
+    groups.laps.push_back(groups.session); // Work intervals followed by a rollup.
+    check(groups, 80);
+    groups.laps = {groups.laps[0], groups.laps[0], groups.laps[1], groups.laps[1]};
+    check(groups, 80); // Paired sets are outside this correction.
+    groups.laps = {{}, {}, {1000, UINT32_MAX, 32000, 32000, 0xFFFF}};
+    check(groups, 80); // Do not ignore a third, incomplete lap.
+}
+
 void checkSingleZeroLapCalories() {
     struct Summary {
         std::uint32_t start = 1000, elapsed = 32000, timer = 32000, distance = 9600;
@@ -3367,6 +3520,7 @@ int main(int argc, char *argv[]) {
     checkTerminalTimerPauseBoundaries();
     checkTrailingLapCalories();
     checkPartialLapCalorieOverlap();
+    checkCorosDuplicateStrengthCalories();
     checkSingleZeroLapCalories();
     checkPartialLapCaloriesUseSessionTotals();
     checkMultiSessionDistanceTotals();
