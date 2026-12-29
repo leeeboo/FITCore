@@ -2297,6 +2297,33 @@ void checkCorosDuplicateStrengthCalories() {
             + 28 * std::clamp((t - 32) / 8, 0.0, 1.0);
     });
 
+    // The last two laps summarize all work and all rest respectively.
+    // They overlap the earlier details and both end at the session boundary.
+    auto rollup = paired;
+    rollup.laps = {paired.laps[0], paired.laps[1], paired.laps[4], paired.laps[5],
+                   {1009, 1032, 22790, 22790, 40}, {1023, 1032, 9210, 9210, UINT16_MAX}};
+    for (int first : {12, 20}) {
+        auto activity = rollup;
+        activity.laps[0].calories = static_cast<std::uint16_t>(first);
+        activity.laps[2].calories = static_cast<std::uint16_t>(40 - first);
+        checkGroups(activity, [first](double t) {
+            return first * std::clamp(t / 10, 0.0, 1.0)
+                + (40 - first) * std::clamp((t - 14) / 13, 0.0, 1.0);
+        });
+    }
+    auto longerRollup = rollup;
+    longerRollup.last = longerRollup.session.end = 1043;
+    longerRollup.session.timer = longerRollup.session.elapsed = 43400;
+    longerRollup.session.calories = 49;
+    longerRollup.laps.resize(4);
+    longerRollup.laps.insert(longerRollup.laps.end(), {
+        {1032, 1040, 8350, 8350, 9}, {1040, 1043, 3050, 3050, UINT16_MAX},
+        {1012, 1043, 31140, 31140, 49}, {1031, 1043, 12260, 12260, UINT16_MAX}});
+    checkGroups(longerRollup, [](double t) {
+        return 12 * std::clamp(t / 10, 0.0, 1.0) + 28 * std::clamp((t - 14) / 13, 0.0, 1.0)
+            + 9 * std::clamp((t - 32) / 8, 0.0, 1.0);
+    });
+
     // Ambiguous inputs must keep the ordinary lap curve, including its interior.
     const auto unchanged = [&](auto mutate, const Activity *source = nullptr) {
         auto activity = source ? *source : paired;
@@ -2364,6 +2391,37 @@ void checkCorosDuplicateStrengthCalories() {
     unchanged([](auto &a) { a.laps[4].start = a.laps[5].start = 1013; }, &twoSets);
     unchanged([](auto &a) { a.laps[4].end = a.laps[5].end = 1031; }, &twoSets);
     unchanged([](auto &a) { a.laps[8].calories = a.laps[9].calories = 0; a.session.calories = 40; }, &threeSets);
+    for (const auto *source : {&rollup, &longerRollup}) {
+        unchanged([](auto &a) { a.setMessage = true; }, source);
+        unchanged([](auto &a) { a.recordCalories = true; }, source);
+        unchanged([](auto &a) { a.pause = true; }, source);
+        unchanged([](auto &a) { a.stopType = 1; }, source);
+        unchanged([](auto &a) { a.session.subSport = 26; }, source);
+        unchanged([](auto &a) { a.laps.back().sport = 1; }, source);
+        unchanged([](auto &a) { a.laps[0].distance = 0; }, source);
+        unchanged([](auto &a) { a.session.calories++; }, source);
+        unchanged([](auto &a) { a.laps[0].calories--; }, source);
+        unchanged([](auto &a) { a.laps[1].calories = 0; }, source);
+        unchanged([](auto &a) { a.laps.back().calories = 0; }, source);
+        unchanged([](auto &a) { a.laps[a.laps.size() - 2].calories--; }, source);
+        unchanged([](auto &a) { a.laps[2].start++; }, source);
+        unchanged([](auto &a) { a.laps.back().end++; }, source);
+        unchanged([](auto &a) { a.session.timer = ++a.session.elapsed; }, source);
+        unchanged([](auto &a) { a.laps.back().timer = ++a.laps.back().elapsed; }, source);
+        // A millisecond assigned to the wrong category leaves the grand total intact.
+        unchanged([](auto &a) {
+            a.laps[0].timer = ++a.laps[0].elapsed;
+            a.laps[1].timer = --a.laps[1].elapsed;
+        }, source);
+        unchanged([](auto &a) { a.laps.push_back({1000, UINT32_MAX, 0, 0, UINT16_MAX}); }, source);
+    }
+    unchanged([](auto &a) { a.laps[3].end++; }, &rollup);
+    unchanged([](auto &a) { a.laps[4].end--; }, &rollup);
+    unchanged([](auto &a) { a.laps[0].calories = 0; a.laps[2].calories = 40; }, &rollup);
+    unchanged([](auto &a) {
+        a.session.sport = 2;
+        for (auto &lap : a.laps) lap.sport = 2;
+    }, &rollup);
 }
 
 void checkSingleZeroLapCalories() {

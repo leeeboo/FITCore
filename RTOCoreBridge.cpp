@@ -959,18 +959,23 @@ bool hasDuplicateCorosStrengthLap(const FITParseResult &result,
     });
 }
 
-bool hasDuplicateCorosStrengthGroups(const FITParseResult &result,
-                                    const TimerTimeline &timeline) noexcept {
+struct CorosStrengthGroups {
+    std::size_t detailCount;
+    std::size_t stride;
+};
+
+std::optional<CorosStrengthGroups> corosStrengthGroups(const FITParseResult &result,
+                                                       const TimerTimeline &timeline) noexcept {
     const auto &laps = result.laps;
-    const bool endsWithWork = laps.size() == 6 || laps.size() == 10;
-    if ((!endsWithWork && laps.size() != 8) || !isCorosStrengthSession(result, timeline, laps.size())
-        || result.hasSetMessages || result.hasRecordCalories) return false;
+    if ((laps.size() != 6 && laps.size() != 8 && laps.size() != 10)
+        || !isCorosStrengthSession(result, timeline, laps.size())
+        || result.hasSetMessages || result.hasRecordCalories) return std::nullopt;
     const auto &session = result.sessions.front();
     if (result.events.size() != 2 || !result.events.front().isTimerStart() || !result.events.back().isTimerStop()
         || result.events.front().timestamp != session.startTime || result.events.back().timestamp != session.timestamp
         || laps[0].startTime != session.startTime
         || std::any_of(result.records.begin(), result.records.end(),
-                       [](const FITRawRecord &record) { return record.distanceMeters.has_value(); })) return false;
+                       [](const FITRawRecord &record) { return record.distanceMeters.has_value(); })) return std::nullopt;
 
     // Absolute timestamps are whole seconds. Independently verify the FIT
     // millisecond timers below, without accepting a one-tick discrepancy.
@@ -980,12 +985,41 @@ bool hasDuplicateCorosStrengthGroups(const FITParseResult &result,
             && interval.totalTimerTimeSeconds == interval.totalElapsedTimeSeconds
             && std::abs(*interval.totalTimerTimeSeconds - (*interval.timestamp - *interval.startTime)) < 1.0;
     };
-    if (!continuous(session) || !std::all_of(laps.begin(), laps.end(), continuous)) return false;
+    if (!continuous(session) || !std::all_of(laps.begin(), laps.end(), continuous)) return std::nullopt;
+
+    // Some files end with separate work and rest totals. Require the original
+    // pairs to cover the whole session and reconcile each timer independently.
+    const auto detailCount = laps.size() - 2;
+    const auto &workTotal = laps[detailCount];
+    const auto &restTotal = laps.back();
+    if ((laps.size() == 6 || laps.size() == 8) && result.events.back().eventType == 4
+        && workTotal.timestamp == session.timestamp && restTotal.timestamp == session.timestamp
+        && workTotal.startTime > session.startTime && restTotal.startTime > session.startTime
+        && workTotal.totalCalories == session.totalCalories && !restTotal.totalCalories) {
+        double workSeconds = 0.0, restSeconds = 0.0;
+        int calories = 0;
+        for (std::size_t i = 0; i < detailCount; i += 2) {
+            const auto &work = laps[i];
+            const auto &rest = laps[i + 1];
+            const auto nextStart = i + 2 < detailCount ? laps[i + 2].startTime : session.timestamp;
+            if (work.timestamp != rest.startTime || rest.timestamp != nextStart
+                || work.totalCalories.value_or(0) <= 0 || rest.totalCalories) return std::nullopt;
+            workSeconds += *work.totalTimerTimeSeconds;
+            restSeconds += *rest.totalTimerTimeSeconds;
+            calories += *work.totalCalories;
+        }
+        if (calories != session.totalCalories
+            || std::abs(workSeconds - *workTotal.totalTimerTimeSeconds) >= 0.000001
+            || std::abs(restSeconds - *restTotal.totalTimerTimeSeconds) >= 0.000001
+            || std::abs(workSeconds + restSeconds - *session.totalTimerTimeSeconds) >= 0.000001) return std::nullopt;
+        return CorosStrengthGroups{detailCount, 2};
+    }
 
     // In FIT file order each work/rest pair is followed by the same work
     // shifted to end with the rest, then an exact repeat of that rest.
     double seconds = 0.0;
     int calories = 0;
+    const bool endsWithWork = laps.size() == 6 || laps.size() == 10;
     const auto pairedCount = endsWithWork ? laps.size() - 2 : laps.size();
     for (std::size_t i = 0; i < pairedCount; i += 4) {
         const auto &work = laps[i];
@@ -999,7 +1033,7 @@ bool hasDuplicateCorosStrengthGroups(const FITParseResult &result,
             || work.totalCalories.value_or(0) <= 0 || work.totalCalories != shifted.totalCalories
             || rest.totalCalories || repeatedRest.totalCalories
             || rest.startTime != repeatedRest.startTime || rest.timestamp != repeatedRest.timestamp
-            || rest.totalTimerTimeSeconds != repeatedRest.totalTimerTimeSeconds) return false;
+            || rest.totalTimerTimeSeconds != repeatedRest.totalTimerTimeSeconds) return std::nullopt;
         seconds += *work.totalTimerTimeSeconds + *rest.totalTimerTimeSeconds;
         calories += *work.totalCalories;
     }
@@ -1011,27 +1045,29 @@ bool hasDuplicateCorosStrengthGroups(const FITParseResult &result,
         if (result.events.back().eventType != 4 || last.timestamp != session.timestamp
             || last.startTime != copy.startTime || last.timestamp != copy.timestamp
             || last.totalTimerTimeSeconds != copy.totalTimerTimeSeconds
-            || last.totalCalories.value_or(0) <= 0 || last.totalCalories != copy.totalCalories) return false;
+            || last.totalCalories.value_or(0) <= 0 || last.totalCalories != copy.totalCalories) return std::nullopt;
         seconds += *last.totalTimerTimeSeconds;
         calories += *last.totalCalories;
     }
-    return calories == session.totalCalories && std::abs(seconds - *session.totalTimerTimeSeconds) < 0.000001;
+    if (calories != session.totalCalories || std::abs(seconds - *session.totalTimerTimeSeconds) >= 0.000001)
+        return std::nullopt;
+    return CorosStrengthGroups{laps.size(), 4};
 }
 
 std::vector<CaloriePoint> makeCaloriePoints(const FITParseResult &result,
                                            const TimerTimeline &timeline,
                                            const std::vector<SessionWindow> &windows,
                                            double recordEnd) {
-    if (hasDuplicateCorosStrengthGroups(result, timeline)) {
+    if (const auto groups = corosStrengthGroups(result, timeline)) {
         // Each verified block starts with the original work lap. Anchor
         // both sides of a rest only when the block actually contains one.
         const auto &laps = result.laps;
         std::vector<CaloriePoint> points{{0.0, 0.0}};
         double total = 0.0;
-        for (std::size_t i = 0; i < laps.size(); i += 4) {
+        for (std::size_t i = 0; i < groups->detailCount; i += groups->stride) {
             total += *laps[i].totalCalories;
             points.push_back({timeline.elapsedAt(*laps[i].timestamp), total});
-            if (i + 2 < laps.size()) points.push_back({timeline.elapsedAt(*laps[i + 1].timestamp), total});
+            if (!laps[i + 1].totalCalories) points.push_back({timeline.elapsedAt(*laps[i + 1].timestamp), total});
         }
         return points;
     }
