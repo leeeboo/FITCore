@@ -177,7 +177,22 @@ void collectPauseReadings(SessionData &data, double startUnixSeconds) {
     }
 }
 
-void normalizeSessionData(SessionData &data, bool estimateStartupContactTime = true);
+// Keep genuine sensor readings separate from the motion series until lap
+// and session corrections are complete. A later pass may trim the tail again.
+struct Cooldown {
+    explicit Cooldown(const std::vector<Sample> &source) {
+        const auto last = std::find_if(source.rbegin(), source.rend(), [](const Sample &sample) {
+            return !sample.isRecordingGap && (sample.heartRate || sample.powerWatts || sample.strydPowerWatts);
+        });
+        if (last != source.rend()) lastReading = last->elapsedSeconds;
+    }
+
+    std::optional<double> lastReading;
+    std::vector<Sample> readings;
+    void restore(SessionData &data);
+};
+
+void normalizeSessionData(SessionData &data, bool estimateStartupContactTime, Cooldown &cooldown);
 double distanceBaseline(const std::vector<Sample> &samples);
 Sample sampleAt(const SessionData &data, double elapsed);
 void smoothQuantizedAltitudeDisplay(SessionData &data);
@@ -1141,7 +1156,9 @@ SessionData makeSessionData(FITParseResult result) {
         }
         data.durationSeconds = data.samples.back().elapsedSeconds;
         data.wallDurationSeconds = data.durationSeconds;
-        normalizeSessionData(data);
+        Cooldown cooldown(data.samples);
+        normalizeSessionData(data, true, cooldown);
+        cooldown.restore(data);
         if (smoothCOROSAltitude) smoothQuantizedAltitudeDisplay(data);
         return data;
     }
@@ -1234,11 +1251,12 @@ SessionData makeSessionData(FITParseResult result) {
     }
     data.durationSeconds = data.samples.back().elapsedSeconds;
     const double distanceOffset = distanceBaseline(data.samples);
-    normalizeSessionData(data);
+    Cooldown cooldown(data.samples);
+    normalizeSessionData(data, true, cooldown);
     // Swift applies summary anchors to the already normalized series, then
     // reconstructs it. Keep that order so monotone distance survives a lap.
     if (applyAuthoritativeLapAnchors(data, result.laps, result.sessions, timeline, aggregateDistance)) {
-        normalizeSessionData(data, false);
+        normalizeSessionData(data, false, cooldown);
     }
     // FIT session summaries are authoritative only when they extend the parsed
     // record tail.  Preserve the record tail otherwise: a session's total can
@@ -1290,11 +1308,12 @@ SessionData makeSessionData(FITParseResult result) {
                 data.samples.push_back(std::move(tail));
             }
             data.durationSeconds = data.samples.back().elapsedSeconds;
-            normalizeSessionData(data, false);
+            normalizeSessionData(data, false, cooldown);
         }
     }
     data.durationSeconds = data.samples.back().elapsedSeconds;
     if (smoothCOROSAltitude) smoothQuantizedAltitudeDisplay(data);
+    cooldown.restore(data);
     return data;
 }
 
@@ -2443,7 +2462,7 @@ std::vector<MotionResumptionCorrection> motionResumptionCorrections(const std::v
     return corrections;
 }
 
-void trimIncompleteTailAndInherit(std::vector<Sample> &samples) {
+void trimIncompleteTailAndInherit(std::vector<Sample> &samples, Cooldown &cooldown) {
     if (samples.size() < 2) { return; }
     const auto recordedCount = static_cast<std::size_t>(std::count_if(
         samples.begin(), samples.end(), [](const Sample &sample) { return !sample.isRecordingGap; }));
@@ -2472,6 +2491,11 @@ void trimIncompleteTailAndInherit(std::vector<Sample> &samples) {
                 && *tail.distanceMeters - *previous->distanceMeters > kDistanceEpsilon;
         }
         if (moving) { break; }
+        // Never extend the tail using interpolated values from an empty trailer.
+        if (cooldown.lastReading && tail.elapsedSeconds <= *cooldown.lastReading &&
+            (cooldown.readings.empty() || tail.elapsedSeconds < cooldown.readings.back().elapsedSeconds)) {
+            cooldown.readings.push_back(std::move(samples.back()));
+        }
         samples.pop_back();
     }
     for (auto field : {&Sample::heartRate, &Sample::cadence}) {
@@ -2488,6 +2512,49 @@ void trimIncompleteTailAndInherit(std::vector<Sample> &samples) {
             (*current).*field = (*last).*field;
         }
     }
+}
+
+void Cooldown::restore(SessionData &data) {
+    if (readings.empty()) return;
+    std::reverse(readings.begin(), readings.end());
+    auto &samples = data.samples;
+    const auto originalSize = samples.size();
+    const auto earlier = [](const Sample &a, const Sample &b) { return a.elapsedSeconds < b.elapsedSeconds; };
+    const auto first = std::lower_bound(samples.begin(), samples.end(), readings.front(), earlier);
+    auto reading = readings.begin();
+    for (auto point = first; point != samples.end(); ++point) {
+        // Summary and fractional lap anchors retain their distances and times.
+        // Their copied sensor fields must not jump back to pre-cooldown values.
+        while (reading + 1 != readings.end() && !earlier(*point, *(reading + 1))) ++reading;
+        if (point->isRecordingGap || reading->isRecordingGap) {
+            if (point->elapsedSeconds == reading->elapsedSeconds) *point = *reading;
+            continue;
+        }
+        point->heartRate = reading->heartRate;
+        point->powerWatts = reading->powerWatts;
+        point->strydPowerWatts = reading->strydPowerWatts;
+        point->cadence = reading->cadence;
+        point->cadenceIsRPM = reading->cadenceIsRPM;
+    }
+    // Restore points omitted entirely, without duplicating existing anchors.
+    auto index = static_cast<std::size_t>(first - samples.begin());
+    for (auto &sample : readings) {
+        while (index < originalSize && earlier(samples[index], sample)) ++index;
+        if (index < originalSize && samples[index].elapsedSeconds == sample.elapsedSeconds) continue;
+        if (samples.size() >= kMaximumResampledSampleCount) {
+            throw FITError(FITErrorKind::activityDurationLimitExceeded, "FIT activity exceeds the sample limit.");
+        }
+        if (sample.distanceMeters) {
+            if (index > 0 && samples[index - 1].distanceMeters)
+                sample.distanceMeters = std::max(*sample.distanceMeters, *samples[index - 1].distanceMeters);
+            if (index < originalSize && samples[index].distanceMeters)
+                sample.distanceMeters = std::min(*sample.distanceMeters, *samples[index].distanceMeters);
+        }
+        samples.push_back(std::move(sample));
+    }
+    std::inplace_merge(samples.begin(), samples.begin() + originalSize, samples.end(), earlier);
+    data.durationSeconds = samples.back().elapsedSeconds;
+    rebuildSessionViews(data);
 }
 
 void enrichTotalAscent(std::vector<Sample> &samples) {
@@ -2697,7 +2764,7 @@ void rebuildSessionViews(SessionData &data) {
     data.wallDurationSeconds = std::max(data.durationSeconds, previousWall);
 }
 
-void normalizeSessionData(SessionData &data, bool estimateStartupContactTime) {
+void normalizeSessionData(SessionData &data, bool estimateStartupContactTime, Cooldown &cooldown) {
     if (data.samples.empty()) { rebuildSessionViews(data); return; }
     if (!finite(data.durationSeconds)
         || data.durationSeconds > kMaximumTimelineDurationSeconds) {
@@ -2770,7 +2837,7 @@ void normalizeSessionData(SessionData &data, bool estimateStartupContactTime) {
         gap.isRecordingGap = true;
         sample = std::move(gap);
     }
-    trimIncompleteTailAndInherit(resampled);
+    trimIncompleteTailAndInherit(resampled, cooldown);
     if (resampled.empty()) {
         throw FITError(FITErrorKind::noRecordMessages,
             "FIT contains no usable telemetry records.");
@@ -3329,7 +3396,9 @@ void normalizeValueData(SessionData &data, bool estimateContactTime) {
     });
     data.durationSeconds = data.samples.empty() ? 0.0
         : std::max(0.0, data.samples.back().elapsedSeconds - data.samples.front().elapsedSeconds);
-    normalizeSessionData(data, estimateContactTime);
+    Cooldown cooldown(data.samples);
+    normalizeSessionData(data, estimateContactTime, cooldown);
+    cooldown.restore(data);
     // The old ABI's clamp uses an absolute timeline end; the value facade's
     // duration is explicitly last.elapsed-first.elapsed, as in Swift.
     if (!data.samples.empty()) data.durationSeconds = std::max(0.0, data.samples.back().elapsedSeconds);

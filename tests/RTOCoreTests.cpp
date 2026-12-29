@@ -2545,6 +2545,56 @@ std::vector<std::uint8_t> makeSparseHeartRateAltitudeFIT() {
     return makeFIT(data);
 }
 
+void checkCooldownReadings() {
+    for (const bool summary : {false, true}) {
+        for (const bool heartRate : {false, true}) {
+            // With a summary, leave more than the interpolation gap between
+            // the last moving point and a fractional activity end.
+            const std::uint32_t stop = summary ? 60 : 80;
+            const double end = summary ? 100.25 : 100;
+            std::vector<std::uint8_t> data;
+            appendRecordDefinition(data, {{253, 4, 6}, {3, 1, 2}, {4, 1, 2}, {5, 4, 6},
+                                          {6, 2, 4}, {7, 2, 4}});
+            for (std::uint32_t t = 0; t <= 100; ++t) {
+                const bool resting = t > stop;
+                data.push_back(0);
+                appendUInt32(data, 1'000 + t);
+                data.push_back(!resting ? 155 : heartRate ? 152 : 0xff);
+                data.push_back(resting ? 0xff : 80);
+                appendUInt32(data, std::min(stop, t) * 300);
+                appendUInt16(data, resting ? 0 : 3'000);
+                appendUInt16(data, !resting ? 350 : heartRate ? 0xffff : 0);
+            }
+            // An empty trailer must not extend the activity, even when a
+            // resampled point between records carries the last sensor value.
+            appendRecordDefinition(data, {{253, 4, 6}});
+            data.push_back(0);
+            appendUInt32(data, 1'103);
+            if (summary) {
+                appendSessionTailDefinition(data, true);
+                appendTailSession(data, 1'100, 1'000, 100'250, 100'250, stop * 300, true);
+            }
+            const auto bytes = makeFIT(data);
+            auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+            assert(session);
+            assert(rto_session_duration_v1(session) == end);
+            assert(rto_session_wall_duration_v1(session) == end);
+            RTOTelemetrySnapshotV7 sample{};
+            assert(rto_session_sample_mapped_v7(session, stop, stop, &sample, nullptr));
+            assert(sample.heart_rate_bpm == 155 && sample.power_watts == 350);
+            for (double t : {stop + 1.0, 95.0, 100.0, end}) {
+                assert(rto_session_sample_mapped_v7(session, t, t, &sample, nullptr));
+                assert(!(sample.valid_fields & RTO_VALID_CADENCE_SPM));
+                assert(bool(sample.valid_fields & RTO_VALID_HEART_RATE_BPM) == heartRate);
+                assert(bool(sample.valid_fields & RTO_VALID_POWER_WATTS) == !heartRate);
+                if (heartRate) assert(sample.heart_rate_bpm == 152);
+                else assert(sample.power_watts == 0);
+            }
+            rto_session_release_v1(session);
+        }
+    }
+}
+
 void checkNumericThresholdAndSparseTailRegressions() {
     const auto open = [](const auto &bytes) {
         auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
@@ -3021,6 +3071,7 @@ int main(int argc, char *argv[]) {
     checkPartialLapCaloriesUseSessionTotals();
     checkMultiSessionDistanceTotals();
     checkLongitudeInterpolationAcrossDateLine();
+    checkCooldownReadings();
     checkNumericThresholdAndSparseTailRegressions();
     TemporaryFIT file;
     RTOCoreErrorV1 error{};
