@@ -961,14 +961,14 @@ bool hasDuplicateCorosStrengthLap(const FITParseResult &result,
 
 bool hasDuplicateCorosStrengthGroups(const FITParseResult &result,
                                     const TimerTimeline &timeline) noexcept {
-    if (!isCorosStrengthSession(result, timeline, 8) || result.hasSetMessages || result.hasRecordCalories)
-        return false;
-    const auto &session = result.sessions.front();
     const auto &laps = result.laps;
+    const bool endsWithWork = laps.size() == 6 || laps.size() == 10;
+    if ((!endsWithWork && laps.size() != 8) || !isCorosStrengthSession(result, timeline, laps.size())
+        || result.hasSetMessages || result.hasRecordCalories) return false;
+    const auto &session = result.sessions.front();
     if (result.events.size() != 2 || !result.events.front().isTimerStart() || !result.events.back().isTimerStop()
         || result.events.front().timestamp != session.startTime || result.events.back().timestamp != session.timestamp
-        || laps[0].startTime != session.startTime || laps[1].timestamp != laps[4].startTime
-        || laps[5].timestamp != session.timestamp
+        || laps[0].startTime != session.startTime
         || std::any_of(result.records.begin(), result.records.end(),
                        [](const FITRawRecord &record) { return record.distanceMeters.has_value(); })) return false;
 
@@ -986,12 +986,14 @@ bool hasDuplicateCorosStrengthGroups(const FITParseResult &result,
     // shifted to end with the rest, then an exact repeat of that rest.
     double seconds = 0.0;
     int calories = 0;
-    for (std::size_t i : {0u, 4u}) {
+    const auto pairedCount = endsWithWork ? laps.size() - 2 : laps.size();
+    for (std::size_t i = 0; i < pairedCount; i += 4) {
         const auto &work = laps[i];
         const auto &rest = laps[i + 1];
         const auto &shifted = laps[i + 2];
         const auto &repeatedRest = laps[i + 3];
-        if (work.timestamp != rest.startTime || shifted.timestamp != rest.timestamp
+        const auto nextStart = i + 4 < laps.size() ? laps[i + 4].startTime : session.timestamp;
+        if (work.timestamp != rest.startTime || rest.timestamp != nextStart || shifted.timestamp != rest.timestamp
             || !(work.startTime < shifted.startTime && shifted.startTime < work.timestamp)
             || work.totalTimerTimeSeconds != shifted.totalTimerTimeSeconds
             || work.totalCalories.value_or(0) <= 0 || work.totalCalories != shifted.totalCalories
@@ -1001,6 +1003,18 @@ bool hasDuplicateCorosStrengthGroups(const FITParseResult &result,
         seconds += *work.totalTimerTimeSeconds + *rest.totalTimerTimeSeconds;
         calories += *work.totalCalories;
     }
+    if (endsWithWork) {
+        // A stop_all immediately after the last set leaves two identical
+        // work laps ending at the session boundary, with no trailing rest.
+        const auto &last = laps[pairedCount];
+        const auto &copy = laps.back();
+        if (result.events.back().eventType != 4 || last.timestamp != session.timestamp
+            || last.startTime != copy.startTime || last.timestamp != copy.timestamp
+            || last.totalTimerTimeSeconds != copy.totalTimerTimeSeconds
+            || last.totalCalories.value_or(0) <= 0 || last.totalCalories != copy.totalCalories) return false;
+        seconds += *last.totalTimerTimeSeconds;
+        calories += *last.totalCalories;
+    }
     return calories == session.totalCalories && std::abs(seconds - *session.totalTimerTimeSeconds) < 0.000001;
 }
 
@@ -1009,14 +1023,17 @@ std::vector<CaloriePoint> makeCaloriePoints(const FITParseResult &result,
                                            const std::vector<SessionWindow> &windows,
                                            double recordEnd) {
     if (hasDuplicateCorosStrengthGroups(result, timeline)) {
-        // Anchor both sides of each rest to the same total. The two work
-        // intervals account for every calorie in the session.
+        // Each verified block starts with the original work lap. Anchor
+        // both sides of a rest only when the block actually contains one.
         const auto &laps = result.laps;
-        const double first = *laps[0].totalCalories;
-        const double total = first + *laps[4].totalCalories;
-        return {{0.0, 0.0}, {timeline.elapsedAt(*laps[0].timestamp), first},
-                {timeline.elapsedAt(*laps[1].timestamp), first}, {timeline.elapsedAt(*laps[4].timestamp), total},
-                {timeline.elapsedAt(*laps[5].timestamp), total}};
+        std::vector<CaloriePoint> points{{0.0, 0.0}};
+        double total = 0.0;
+        for (std::size_t i = 0; i < laps.size(); i += 4) {
+            total += *laps[i].totalCalories;
+            points.push_back({timeline.elapsedAt(*laps[i].timestamp), total});
+            if (i + 2 < laps.size()) points.push_back({timeline.elapsedAt(*laps[i + 1].timestamp), total});
+        }
+        return points;
     }
     std::vector<CaloriePoint> points{{0.0, 0.0}};
     std::vector<std::pair<std::size_t, const FITRawLap *>> sortedLaps;

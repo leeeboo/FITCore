@@ -2085,6 +2085,7 @@ void checkCorosDuplicateStrengthCalories() {
         std::uint8_t fileType = 4;
         bool extraSession = false, extraFileID = false, pause = false;
         bool timerBounds = false, setMessage = false, recordCalories = false;
+        std::uint8_t stopType = 4;
         std::uint32_t last = 1032;
     };
     const auto load = [](const Activity &a) {
@@ -2103,7 +2104,7 @@ void checkCorosDuplicateStrengthCalories() {
         for (unsigned time = 1000; time <= a.last; ++time) {
             if (!a.pause || time <= 1008 || time >= 1018) appendTimestampOnlyRecord(bytes, time);
         }
-        if (a.timerBounds) appendTimerEvent(bytes, a.last, 4);
+        if (a.timerBounds) appendTimerEvent(bytes, a.last, a.stopType);
         if (a.setMessage) bytes.insert(bytes.end(), {0x45, 0, 0, 225, 0, 1, 5, 1, 0, 5, 1});
         if (a.recordCalories) {
             appendRecordDefinition(bytes, {{253, 4, 6}, {33, 2, 4}});
@@ -2251,18 +2252,11 @@ void checkCorosDuplicateStrengthCalories() {
         assert(sample.valid_fields & RTO_VALID_TOTAL_CALORIES);
         return sample.total_calories;
     };
-    for (int first : {12, 20}) { // Two distinct sets can burn the same calories.
-        auto activity = paired;
-        for (int i : {0, 2, 4, 6}) {
-            activity.laps[i].calories = static_cast<std::uint16_t>(i < 4 ? first : 40 - first);
-        }
+    const auto checkGroups = [&](const Activity &activity, auto expected) {
         auto *session = load(activity);
-        assert(rto_session_duration_v1(session) == 32 && rto_session_wall_duration_v1(session) == 32);
-        const auto expected = [first](double t) {
-            return first * std::clamp(t / 10, 0.0, 1.0)
-                + (40 - first) * std::clamp((t - 14) / 13, 0.0, 1.0);
-        };
-        for (int frame = 960; frame >= 0; --frame) {
+        const int duration = static_cast<int>(activity.last - activity.session.start);
+        assert(rto_session_duration_v1(session) == duration && rto_session_wall_duration_v1(session) == duration);
+        for (int frame = duration * 30; frame >= 0; --frame) {
             const double t = frame / 30.0;
             assert(std::abs(read(session, t) - expected(t)) < 1e-8);
         }
@@ -2274,10 +2268,38 @@ void checkCorosDuplicateStrengthCalories() {
             assert(std::abs(s.total_calories - expected(s.elapsed_seconds)) < 1e-8);
         }
         rto_session_release_v1(session);
-    }
-    // Ambiguous inputs must keep the ordinary lap curve, including its interior.
-    const auto unchanged = [&](auto mutate) {
+    };
+    for (int first : {12, 20}) { // Two distinct sets can burn the same calories.
         auto activity = paired;
+        for (int i : {0, 2, 4, 6}) {
+            activity.laps[i].calories = static_cast<std::uint16_t>(i < 4 ? first : 40 - first);
+        }
+        checkGroups(activity, [first](double t) {
+            return first * std::clamp(t / 10, 0.0, 1.0)
+                + (40 - first) * std::clamp((t - 14) / 13, 0.0, 1.0);
+        });
+    }
+    // Stopping immediately after the last set leaves two identical work
+    // laps with no following rest. Count the last set through its final frame.
+    auto twoSets = paired;
+    twoSets.laps.resize(4);
+    twoSets.laps.insert(twoSets.laps.end(), 2, Summary{1014, 1032, 17840, 17840, 28});
+    checkGroups(twoSets, [](double t) {
+        return 12 * std::clamp(t / 10, 0.0, 1.0) + 28 * std::clamp((t - 14) / 18, 0.0, 1.0);
+    });
+    auto threeSets = paired;
+    threeSets.last = threeSets.session.end = 1040;
+    threeSets.session.timer = threeSets.session.elapsed = 40350;
+    threeSets.session.calories = 68;
+    threeSets.laps.insert(threeSets.laps.end(), 2, Summary{1032, 1040, 8350, 8350, 28});
+    checkGroups(threeSets, [](double t) {
+        return 12 * std::clamp(t / 10, 0.0, 1.0) + 28 * std::clamp((t - 14) / 13, 0.0, 1.0)
+            + 28 * std::clamp((t - 32) / 8, 0.0, 1.0);
+    });
+
+    // Ambiguous inputs must keep the ordinary lap curve, including its interior.
+    const auto unchanged = [&](auto mutate, const Activity *source = nullptr) {
+        auto activity = source ? *source : paired;
         mutate(activity);
         auto *actual = load(activity);
         activity.manufacturer = 1;
@@ -2321,6 +2343,27 @@ void checkCorosDuplicateStrengthCalories() {
     unchanged([](auto &a) { a.laps.resize(6); });
     unchanged([](auto &a) { a.laps.push_back(a.session); });
     unchanged([](auto &a) { a.laps.push_back({1000, UINT32_MAX, 0, 0, UINT16_MAX}); });
+    for (const auto *direct : {&twoSets, &threeSets}) {
+        unchanged([](auto &a) { a.session.calories--; }, direct);
+        unchanged([](auto &a) { a.session.timer = ++a.session.elapsed; }, direct);
+        unchanged([](auto &a) { a.laps.back().timer = ++a.laps.back().elapsed; }, direct);
+        unchanged([](auto &a) { a.laps.back().calories--; }, direct);
+        unchanged([](auto &a) { a.laps.back().start--; }, direct);
+        unchanged([](auto &a) { a.laps.back().end--; }, direct);
+        unchanged([](auto &a) { a.laps[2].calories++; }, direct);
+        unchanged([](auto &a) { a.laps[1].calories = a.laps[3].calories = 0; }, direct);
+        unchanged([](auto &a) { a.laps.back().subSport = 26; }, direct);
+        unchanged([](auto &a) { a.session.sport = 1; }, direct);
+        unchanged([](auto &a) { a.pause = true; }, direct);
+        unchanged([](auto &a) { a.stopType = 1; }, direct);
+        unchanged([](auto &a) { a.recordCalories = true; }, direct);
+        unchanged([](auto &a) { a.setMessage = true; }, direct);
+        unchanged([](auto &a) { a.laps.pop_back(); }, direct);
+        unchanged([](auto &a) { a.laps.push_back({1000, UINT32_MAX, 0, 0, UINT16_MAX}); }, direct);
+    }
+    unchanged([](auto &a) { a.laps[4].start = a.laps[5].start = 1013; }, &twoSets);
+    unchanged([](auto &a) { a.laps[4].end = a.laps[5].end = 1031; }, &twoSets);
+    unchanged([](auto &a) { a.laps[8].calories = a.laps[9].calories = 0; a.session.calories = 40; }, &threeSets);
 }
 
 void checkSingleZeroLapCalories() {
