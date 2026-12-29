@@ -1021,6 +1021,29 @@ std::optional<double> caloriesAt(const std::vector<CaloriePoint> &points,
     return finite(calories) ? std::optional<double>(calories) : std::nullopt;
 }
 
+void reconcileSingleZeroLap(SessionData &data, const FITParseResult &result,
+                            const TimerTimeline &timeline) {
+    if (result.sessions.size() != 1 || result.laps.size() != 1) return;
+    const auto &session = result.sessions.front();
+    const auto &lap = result.laps.front();
+    // A zero can be a placeholder only when the sole lap describes the
+    // entire session. Compare the original FIT fields, including presence.
+    if (lap.totalCalories != 0 || session.totalCalories.value_or(0) <= 0
+        || session.startTime != timeline.activityStartTimestamp() || lap.startTime != session.startTime
+        || session.totalTimerTimeSeconds.value_or(0) <= 0 || lap.totalTimerTimeSeconds != session.totalTimerTimeSeconds
+        || session.totalElapsedTimeSeconds.value_or(0) <= 0 || lap.totalElapsedTimeSeconds != session.totalElapsedTimeSeconds
+        || session.totalDistanceMeters.value_or(0) <= 0 || lap.totalDistanceMeters != session.totalDistanceMeters) return;
+
+    // Check the final active clock after tail extension and cooldown recovery.
+    // Leave a longer recording and any already supplemented curve untouched.
+    if (std::abs(data.durationSeconds - *session.totalTimerTimeSeconds) >= 0.0005
+        || data.caloriePoints.size() != 2 || data.caloriePoints.back().calories != 0) return;
+    data.caloriePoints.back().calories = *session.totalCalories;
+    for (auto &sample : data.samples) {
+        if (sample.totalCalories) sample.totalCalories = caloriesAt(data.caloriePoints, sample.elapsedSeconds);
+    }
+}
+
 std::optional<std::size_t> nearestSampleIndex(const std::vector<Sample> &samples,
                                               double elapsed) noexcept {
     if (samples.empty() || !finite(elapsed)) {
@@ -1423,6 +1446,7 @@ SessionData makeSessionData(FITParseResult result) {
     data.durationSeconds = data.samples.back().elapsedSeconds;
     if (smoothCOROSAltitude) smoothQuantizedAltitudeDisplay(data);
     cooldown.restore(data);
+    reconcileSingleZeroLap(data, result, timeline);
     return data;
 }
 

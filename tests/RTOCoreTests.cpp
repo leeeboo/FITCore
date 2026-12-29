@@ -2071,6 +2071,75 @@ void checkPartialLapCalorieOverlap() {
     rto_session_release_v1(complete);
 }
 
+void checkSingleZeroLapCalories() {
+    struct Summary {
+        std::uint32_t start = 1000, elapsed = 32000, timer = 32000, distance = 9600;
+        std::uint16_t calories = 0;
+    };
+    const auto check = [](Summary lap, Summary activity, double expected,
+                          unsigned lastRecord = 32, bool repeatActivity = false) {
+        std::vector<std::uint8_t> bytes;
+        appendRecordDefinition(bytes, {{253, 4, 6}});
+        appendPauseSessionDefinition(bytes);
+        appendLapSummaryDefinition(bytes, 3);
+        for (unsigned i = 0; i <= lastRecord; ++i) appendTimestampOnlyRecord(bytes, 1000 + i);
+        const auto add = [&](std::uint8_t type, const Summary &s) {
+            appendLapSummary(bytes, type, 1032, s.start, s.elapsed, s.timer, s.distance, s.calories);
+        };
+        add(3, lap);
+        add(2, activity);
+        if (repeatActivity) add(2, activity);
+        const auto fit = makeFIT(bytes);
+        auto *session = rto_session_create_from_bytes_v1(fit.data(), fit.size(), nullptr);
+        assert(session && rto_session_duration_v1(session) == 32);
+        for (const double t : {32.0, 0.0, 7.25, 16.0, 31.75}) {
+            RTOTelemetrySnapshotV7 sample{};
+            assert(rto_session_sample_mapped_v7(session, t, t, &sample, nullptr));
+            assert(sample.valid_fields & RTO_VALID_TOTAL_CALORIES);
+            assert(std::abs(sample.total_calories - expected * t / 32) < 0.000001);
+        }
+        // Stored samples and the interpolated display must use the same curve.
+        for (std::size_t i = 0; i < rto_series_sample_count_v1(session); ++i) {
+            RTOCoreSampleV1 stored{};
+            assert(rto_series_copy_sample_v1(session, i, &stored));
+            const auto &s = stored.telemetry;
+            assert(s.valid_fields & RTO_VALID_TOTAL_CALORIES);
+            assert(std::abs(s.total_calories - expected * s.elapsed_seconds / 32) < 0.000001);
+        }
+        rto_session_release_v1(session);
+    };
+    Summary total;
+    total.calories = 40;
+    check({}, {}, 0);
+    Summary missing;
+    missing.calories = 0xFFFF;
+    check({}, missing, 0);
+    Summary reported;
+    reported.calories = 7;
+    check(reported, total, 7);
+    check({}, total, 0, 32, true);
+    // Even when mapped endpoints coincide, require all four original fields.
+    check({999}, total, 0);
+    check({1000, 31999}, total, 0);
+    check({1000, 32000, 32001}, total, 40); // Existing uncovered-session fallback.
+    check({1000, 32000, 32000, 9599}, total, 0);
+    for (const auto field : {&Summary::start, &Summary::elapsed, &Summary::timer, &Summary::distance}) {
+        Summary lap, activity = total;
+        lap.*field = activity.*field = UINT32_MAX;
+        check(lap, activity, 0);
+    }
+    for (const auto field : {&Summary::elapsed, &Summary::distance}) {
+        Summary lap, activity = total;
+        lap.*field = activity.*field = 0;
+        check(lap, activity, 0);
+    }
+    Summary shortLap, shortActivity = total;
+    shortLap.timer = shortActivity.timer = 31999;
+    check(shortLap, shortActivity, 0);
+    check({}, total, 40);
+    check({}, total, 40, 31); // The existing summary tail supplies the last second.
+}
+
 void checkPartialLapCaloriesUseSessionTotals() {
     for (const auto mode : {"first", "middle", "last", "duplicate", "contained"}) {
         std::vector<std::uint8_t> bytes;
@@ -2114,6 +2183,8 @@ void checkPartialLapCaloriesUseSessionTotals() {
         {{{5, missing}, {5, 8}}, 2, {{5, 0}, {7.5, 4}, {10, 8}}},
         {{{2, missing}, {3, missing}, {5, missing}}, 10, {{2, 2}, {5, 5}, {10, 10}}},
         {{{5, 0}, {5, missing}}, 10, {{5, 0}, {7.5, 5}, {10, 10}}},
+        {{{5, 0}, {5, 0}}, 10, {{5, 0}, {7.5, 0}, {10, 0}}},
+        {{{8, 4}, {8, 0}, {16, 7}}, 40, {{8, 4}, {12, 4}, {16, 4}, {24, 7.5}, {32, 11}}},
         {{{5, 4}, {5, 2}}, 10, {{5, 4}, {7.5, 5}, {10, 6}}},
     };
     for (const auto &fixture : fixtures) {
@@ -3296,6 +3367,7 @@ int main(int argc, char *argv[]) {
     checkTerminalTimerPauseBoundaries();
     checkTrailingLapCalories();
     checkPartialLapCalorieOverlap();
+    checkSingleZeroLapCalories();
     checkPartialLapCaloriesUseSessionTotals();
     checkMultiSessionDistanceTotals();
     checkLongitudeInterpolationAcrossDateLine();
