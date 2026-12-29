@@ -822,12 +822,25 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
         bool missing = begin == lap;
         bool validIntervals = window.startElapsed >= merged.back().elapsedSeconds;
         bool hasReportedLap = false;
+        bool hasMissingLapDuration = false;
+        bool roundedOverlap = false;
+        double previousStart = window.startElapsed;
         double previousEnd = window.startElapsed;
         double reported = 0.0;
         double missingDuration = 0.0;
         for (auto current = begin; current != lap; ++current) {
             const double start = current->startElapsed.value_or(previousEnd);
-            if (start < previousEnd - 0.001 || current->endElapsed < std::max(start, previousEnd)) {
+            // FIT lap starts have whole-second precision, but the previous
+            // timer can end a fraction of a second later. Both passes already
+            // clip the next interval to previousEnd, so they count it once.
+            if (start < previousEnd - 0.001) {
+                if (previousEnd - start >= 1.0 || start <= previousStart || current->endElapsed <= previousEnd) {
+                    validIntervals = false;
+                    break;
+                }
+                roundedOverlap = true;
+            }
+            if (current->endElapsed < std::max(start, previousEnd)) {
                 validIntervals = false;
                 break;
             }
@@ -843,8 +856,10 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
                 reported += *current->calories;
             } else {
                 missing = true;
+                if (duration > 0.0) hasMissingLapDuration = true;
                 missingDuration += duration;
             }
+            previousStart = start;
             previousEnd = current->endElapsed;
         }
         // A missing lap message leaves an uncovered interval, just as a lap
@@ -856,6 +871,12 @@ void supplementLapCalories(std::vector<CaloriePoint> &points,
         }
         const auto sessionCalories = window.summary->totalCalories;
         const bool usableTotal = sessionCalories && *sessionCalories >= reported;
+        // Relax validation only to fill an actual missing lap from a positive
+        // remainder. Leave fully reported curves and conflicting totals alone.
+        if (roundedOverlap && (!hasReportedLap || !hasMissingLapDuration ||
+                               !sessionCalories || *sessionCalories <= reported)) {
+            validIntervals = false;
+        }
         if (!validIntervals || !missing || (!usableTotal && points.size() <= 1)) {
             for (auto current = begin; current != lap; ++current) appendReported(*current);
             continue;

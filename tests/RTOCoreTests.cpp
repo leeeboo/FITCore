@@ -2014,6 +2014,63 @@ void checkTrailingLapCalories() {
     }
 }
 
+void checkPartialLapCalorieOverlap() {
+    constexpr std::uint16_t missing = UINT16_MAX;
+    const auto makeSession = [](std::uint32_t extraMs, std::uint16_t middle, std::uint16_t last,
+                                std::uint16_t total, std::uint32_t lastMs = 16000) {
+        std::vector<std::uint8_t> bytes;
+        appendRecordDefinition(bytes, {{253, 4, 6}});
+        appendPauseSessionDefinition(bytes);
+        appendLapSummaryDefinition(bytes, 3);
+        for (unsigned t = 0; t <= 32; ++t) appendTimestampOnlyRecord(bytes, 1000 + t);
+        appendLapSummary(bytes, 3, 1008, 1000, 8000, 8000, 0, 4);
+        appendLapSummary(bytes, 3, 1016, 1008, 8000 + extraMs, 8000 + extraMs, 0, middle);
+        appendLapSummary(bytes, 3, 1032, 1016, lastMs, lastMs, 0, last);
+        appendLapSummary(bytes, 2, 1032, 1000, 32000, 32000, 0, total);
+        const auto fit = makeFIT(bytes);
+        auto *session = rto_session_create_from_bytes_v1(fit.data(), fit.size(), nullptr);
+        assert(session);
+        return session;
+    };
+    const auto check = [](const RTOTelemetrySession *session, double t, double expected) {
+        RTOTelemetrySnapshotV7 sample{};
+        assert(rto_session_sample_mapped_v7(session, t, t, &sample, nullptr));
+        assert(sample.valid_fields & RTO_VALID_TOTAL_CALORIES);
+        assert(std::abs(sample.total_calories - expected) < 0.000001);
+    };
+    // A fractional timer end overlaps the next whole-second start. The
+    // overlap contributes only once, even with two adjacent missing laps.
+    for (auto ms : {0U, 1U, 29U, 999U}) {
+        auto *twoMissing = makeSession(ms, missing, missing, 40);
+        auto *oneMissing = makeSession(ms, missing, 7, 40);
+        const double boundary = 16 + ms / 1000.0;
+        for (int frame = 32 * 30; frame >= 0; --frame) {
+            const double t = frame / 30.0;
+            check(twoMissing, t, t <= 8 ? t / 2 : 4 + 36 * (t - 8) / 24);
+            check(oneMissing, t, t <= 8 ? t / 2 : t <= boundary ? 4 + 29 * (t - 8) / (boundary - 8)
+                                                               : 33 + 7 * (t - boundary) / (32 - boundary));
+        }
+        check(oneMissing, boundary, 33);
+        rto_session_release_v1(twoMissing);
+        rto_session_release_v1(oneMissing);
+    }
+    // A whole second of overlap, no usable remainder, or a measured zero
+    // must not enable supplementation that previously failed validation.
+    auto *large = makeSession(1000, missing, missing, 40);
+    check(large, 32, 4);
+    rto_session_release_v1(large);
+    for (const std::uint16_t total : std::array<std::uint16_t, 3>{missing, 10, 11}) {
+        auto *session = makeSession(29, missing, 7, total);
+        check(session, 20, 7.5);
+        check(session, 32, 11);
+        rto_session_release_v1(session);
+    }
+    auto *complete = makeSession(29, 0, 7, 40, 15000);
+    check(complete, 16.029, 4);
+    check(complete, 32, 11);
+    rto_session_release_v1(complete);
+}
+
 void checkPartialLapCaloriesUseSessionTotals() {
     for (const auto mode : {"first", "middle", "last", "duplicate", "contained"}) {
         std::vector<std::uint8_t> bytes;
@@ -3238,6 +3295,7 @@ int main(int argc, char *argv[]) {
     checkSparseTimerPauseBoundaries();
     checkTerminalTimerPauseBoundaries();
     checkTrailingLapCalories();
+    checkPartialLapCalorieOverlap();
     checkPartialLapCaloriesUseSessionTotals();
     checkMultiSessionDistanceTotals();
     checkLongitudeInterpolationAcrossDateLine();
