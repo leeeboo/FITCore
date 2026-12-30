@@ -21,6 +21,8 @@ constexpr std::uint16_t kEventMessage = 21;
 constexpr std::uint16_t kRecordMessage = 20;
 constexpr std::uint16_t kSessionMessage = 18;
 constexpr std::uint16_t kLapMessage = 19;
+constexpr std::uint16_t kSetMessage = 225;
+constexpr std::uint16_t kWeatherConditionsMessage = 128;
 constexpr std::uint16_t kDeveloperFieldDescriptionMessage = 206;
 constexpr std::uint16_t kDeveloperDataIDMessage = 207;
 
@@ -69,7 +71,12 @@ struct ParsedMessage {
     std::optional<std::uint32_t> localTimestamp;
     std::optional<std::int32_t> deviceUTCOffsetSeconds;
     std::optional<std::uint16_t> fileManufacturer;
+    std::optional<std::uint8_t> fileType;
+    bool hasRecordCalories = false;
     FITRawRecord record;
+    bool currentWeather = true;
+    std::optional<std::uint32_t> observedAt;
+    std::optional<int> humidityPercent;
     FITRawEvent event;
     FITRawSession session;
     FITRawLap lap;
@@ -397,9 +404,19 @@ ParsedMessage parseDataMessage(
             }
             break;
         case kFileIDMessage:
+            if (field.number == 0 && field.baseType == 0 && bytes.size == 1) parsed.fileType = bytes.data[0];
             if (field.number == 1) {
                 parsed.fileManufacturer = exactInteger<std::uint16_t>(*value, fieldOffset);
             }
+            break;
+        case kWeatherConditionsMessage:
+            if (field.number == 0) parsed.currentWeather = *value == 0;
+            if (field.number == 1 && field.baseType == 1 && bytes.size == 1)
+                parsed.record.temperatureCelsius = static_cast<int>(*value);
+            if (field.number == 7 && field.baseType == 2 && bytes.size == 1 && *value <= 100)
+                parsed.humidityPercent = static_cast<int>(*value);
+            if (field.number == 9 && field.baseType == 0x86 && bytes.size == 4)
+                parsed.observedAt = static_cast<std::uint32_t>(*value);
             break;
         case kRecordMessage:
             switch (field.number) {
@@ -433,6 +450,9 @@ ParsedMessage parseDataMessage(
                 break;
             case 13:
                 parsed.record.temperatureCelsius = optionalInteger<std::int8_t>(*value);
+                break;
+            case 33:
+                parsed.hasRecordCalories = true;
                 break;
             case 39:
                 parsed.record.verticalOscillationCentimeters = *value / 100.0;
@@ -484,6 +504,9 @@ ParsedMessage parseDataMessage(
             case 5:
                 parsed.session.sport = exactInteger<std::uint8_t>(*value, fieldOffset);
                 break;
+            case 6:
+                if (field.baseType == 0 && bytes.size == 1) parsed.session.subSport = bytes.data[0];
+                break;
             case 2:
                 parsed.session.startTime = exactInteger<std::uint32_t>(*value, fieldOffset);
                 break;
@@ -505,6 +528,12 @@ ParsedMessage parseDataMessage(
             break;
         case kLapMessage:
             switch (field.number) {
+            case 25:
+                if (field.baseType == 0 && bytes.size == 1) parsed.lap.sport = bytes.data[0];
+                break;
+            case 39:
+                if (field.baseType == 0 && bytes.size == 1) parsed.lap.subSport = bytes.data[0];
+                break;
             case 2:
                 parsed.lap.startTime = exactInteger<std::uint32_t>(*value, fieldOffset);
                 break;
@@ -549,15 +578,28 @@ ParsedMessage parseDataMessage(
         }
         const auto &desc = description->second;
         const auto &name = desc.normalizedFieldName;
-        const bool isStrydPower = strydDevelopers[field.developerDataIndex]
-            && (name == "power" || name == "strydpower")
-            && (!desc.nativeMessage || *desc.nativeMessage == kRecordMessage)
+        const bool isStrydRecord = strydDevelopers[field.developerDataIndex]
+            && (!desc.nativeMessage || *desc.nativeMessage == kRecordMessage);
+        const bool isStrydPower = isStrydRecord && (name == "power" || name == "strydpower")
             && (!desc.nativeField || *desc.nativeField == 7);
-        if (!isStrydPower && name != "airpower" && name != "formpower" && name != "legspringstiffness") {
+        const bool isTemperature = isStrydRecord && name == "strydtemperature"
+            && (!desc.nativeField || *desc.nativeField == 13);
+        const bool isHumidity = isStrydRecord && name == "strydhumidity" && !desc.nativeField;
+        if (!isStrydPower && !isTemperature && !isHumidity
+            && name != "airpower" && name != "formpower" && name != "legspringstiffness") {
             continue;
         }
         const auto value = decodeFITNumber(bytes, *desc.fitBaseTypeID, definition.endian);
         if (value) {
+            if (isTemperature || isHumidity) {
+                const double scaled = desc.scaledValue(*value);
+                if (isTemperature && scaled >= -128 && scaled <= 126) {
+                    parsed.record.strydTemperatureCelsius = static_cast<int>(std::round(scaled));
+                } else if (isHumidity && scaled >= 0 && scaled <= 100) {
+                    parsed.record.strydHumidityPercent = static_cast<int>(std::round(scaled));
+                }
+                continue;
+            }
             if (isStrydPower) {
                 const double watts = desc.scaledValue(*value);
                 if (std::isfinite(watts) && watts >= 0.0
@@ -609,9 +651,21 @@ void appendMessage(
         }
         break;
     case kFileIDMessage:
+        ++result.fileIDCount;
+        result.fileType = parsed.fileType;
         result.hasCorosFileID = result.hasCorosFileID || parsed.fileManufacturer == kCorosManufacturerID;
         break;
+    case kWeatherConditionsMessage: {
+        const auto time = parsed.timestamp ? parsed.timestamp : parsed.observedAt;
+        if (!parsed.currentWeather || !time) break;
+        if (parsed.record.temperatureCelsius)
+            result.weatherTemperatures.emplace_back(*time, *parsed.record.temperatureCelsius);
+        if (parsed.humidityPercent)
+            result.weatherHumidities.emplace_back(*time, *parsed.humidityPercent);
+        break;
+    }
     case kRecordMessage:
+        if (parsed.hasRecordCalories) result.hasRecordCalories = true;
         if (parsed.record.hasTelemetryPayload()) {
             result.records.push_back(parsed.record);
         }
@@ -624,7 +678,11 @@ void appendMessage(
     case kSessionMessage:
         result.sessions.push_back(parsed.session);
         break;
+    case kSetMessage:
+        result.hasSetMessages = true;
+        break;
     case kLapMessage:
+        ++result.lapMessageCount;
         if (parsed.lap.timestamp || parsed.lap.totalCalories) {
             result.laps.push_back(parsed.lap);
         }
@@ -658,7 +716,9 @@ bool FITRawRecord::hasTelemetryPayload() const noexcept {
         || airPowerWatts
         || legSpringStiffnessKilonewtonsPerMeter
         || stepLengthMeters
-        || temperatureCelsius;
+        || temperatureCelsius
+        || strydTemperatureCelsius
+        || strydHumidityPercent;
 }
 
 bool FITRawEvent::isTimerStart() const noexcept {

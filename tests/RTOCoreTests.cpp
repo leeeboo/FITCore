@@ -1125,6 +1125,176 @@ void checkPauseResumeC1() {
     rto_session_release_v1(session);
 }
 
+std::vector<std::uint8_t> makeMappedPauseFIT(unsigned lead, unsigned delay, unsigned last = 120) {
+    std::vector<std::uint8_t> data;
+    appendRecordDefinition(data, {
+        {253,4,6}, {0,4,0x85}, {1,4,0x85}, {2,2,4}, {3,1,2}, {4,1,2},
+        {5,4,6}, {6,4,6}, {7,2,4}, {13,1,1}});
+    appendPauseEventDefinition(data);
+    appendTimerEvent(data, 1000, 0);
+    appendTimerEvent(data, 1030, 1);
+    appendTimerEvent(data, 1090, 0);
+    for (unsigned t = 0; t <= last; ++t) {
+        if (t > 30 - lead && t < 90 + delay) continue;
+        const bool before = t <= 30;
+        appendSparseFullRecord(data, 1000 + t, before ? 1000000 : 8000000, 1200000, 3000,
+            before ? 162 : 102, before ? 80 : 70, (before ? t : t - 60) * 300,
+            3000, before ? 310 : 55, 20);
+    }
+    return makeFIT(data);
+}
+
+void checkMappedPauseReadings() {
+    // A stop and a restart share an active timestamp. Exercise the two sides
+    // in reverse order so a previous frame cannot supply the held reading.
+    for (unsigned lead : {1U, 0U, 5U}) for (unsigned delay : {0U, 1U, 2U}) {
+        const auto bytes = makeMappedPauseFIT(lead, delay);
+        auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+        assert(session);
+        for (int frame = 30 * 94; frame >= 30 * 24; --frame) {
+            const double wall = frame / 30.0;
+            const double active = wall - std::clamp(wall - 30.0, 0.0, 60.0);
+            RTOTelemetrySnapshotV7 out{}, legacy{};
+            assert(rto_session_sample_mapped_v7(session, active, wall, &out, nullptr));
+            assert(rto_session_sample_v7(session, active, &legacy, nullptr));
+            // An existing stop record already wins at the collapsed timestamp.
+            // The original sampler owns that case and all post-record frames.
+            if (lead == 0 || wall <= 30 - lead || wall >= 90 + delay) {
+                assert(std::memcmp(&legacy, &out, sizeof(out)) == 0);
+            }
+            if (lead != 0 || wall < 90) {
+                const bool before = wall < 90 + delay;
+                assert(out.heart_rate_bpm == (before ? 162 : 102));
+                assert(out.power_watts == (before ? 310 : 55));
+                assert(out.cadence_spm == (before ? 160 : 140));
+                assert((out.valid_fields & RTO_VALID_LATITUDE) && (out.latitude < 0.25) == before);
+            }
+            assert(out.elapsed_seconds == legacy.elapsed_seconds);
+            assert(out.distance_m == legacy.distance_m && out.altitude_m == legacy.altitude_m);
+            assert(out.timestamp_unix_seconds == legacy.timestamp_unix_seconds);
+        }
+        RTOCoreErrorV1 error{};
+        RTOTelemetrySnapshotV7 invalid{};
+        assert(!rto_session_sample_mapped_v7(
+            session, 30, std::numeric_limits<double>::quiet_NaN(), &invalid, &error));
+        assert(error.code == RTO_CORE_ERROR_INVALID_ARGUMENT);
+        rto_session_release_v1(session);
+    }
+
+    // A last record at restart can collapse into the exact stop sample.
+    // If the recording ends there, keep the existing end-of-activity result.
+    const auto bytes = makeMappedPauseFIT(0, 0, 90);
+    auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+    assert(session && rto_session_wall_duration_v1(session) == 30);
+    RTOTelemetrySnapshotV7 out{}, legacy{};
+    assert(rto_session_sample_mapped_v7(session, 30, 30, &out, nullptr));
+    assert(rto_session_sample_v7(session, 30, &legacy, nullptr));
+    assert(std::memcmp(&legacy, &out, sizeof(out)) == 0);
+    rto_session_release_v1(session);
+}
+
+void checkMappedSensorGaps() {
+    enum class Missing { records, both, heartRate, power, paused, trend, edges, steady, duplicate };
+    const auto makeSession = [](unsigned span, Missing kind) {
+        std::vector<std::uint8_t> data;
+        appendRecordDefinition(data, {
+            {253,4,6}, {0,4,0x85}, {1,4,0x85}, {2,2,4}, {3,1,2}, {4,1,2},
+            {5,4,6}, {6,4,6}, {7,2,4}, {13,1,1}});
+        appendPauseEventDefinition(data);
+        appendTimerEvent(data, 1000, 0);
+        if (kind == Missing::paused) {
+            appendTimerEvent(data, 1060, 1);
+            appendTimerEvent(data, 1061, 0);
+        }
+        for (unsigned t = 0; t <= 120; ++t) {
+            const bool gap = t > 59 && t < 59 + span;
+            if (gap && (kind == Missing::records || kind == Missing::paused)) continue;
+            std::uint8_t hr = t <= 59 ? 155 : 130;
+            std::uint16_t power = t <= 59 ? 270 : 0;
+            if (kind == Missing::steady) {
+                hr = 155;
+                power = 0;
+            }
+            if (kind == Missing::trend && t < 59) hr = 160;
+            if (kind == Missing::edges) {
+                if (t < 3 || t > 117) {
+                    hr = 255;
+                    power = 65535;
+                }
+            } else if (gap) {
+                if (kind != Missing::power) hr = 255;
+                if (kind != Missing::heartRate) power = 65535;
+            }
+            appendSparseFullRecord(data, 1000 + t, 1000000, 1200000, 3000,
+                hr, 80, t * 300, 3000, power, 20);
+            if (kind == Missing::duplicate && t == 59) {
+                appendSparseFullRecord(data, 1000 + t, 1000000, 1200000, 3000,
+                    150, 80, t * 300, 3000, 260, 20);
+            }
+        }
+        const auto bytes = makeFIT(data);
+        auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+        assert(session);
+        return session;
+    };
+
+    for (auto kind : {Missing::records, Missing::both, Missing::heartRate, Missing::power, Missing::edges}) {
+        for (unsigned span : {1U, 2U, 3U, 4U, 6U, 10U, 11U}) {
+            auto *session = makeSession(span, kind);
+            // Query backwards at video frame times, including the original endpoints.
+            for (int frame = 120 * 30; frame >= 0; --frame) {
+                const double t = frame / 30.0;
+                RTOTelemetrySnapshotV7 actual{}, expected{};
+                assert(rto_session_sample_mapped_v7(session, t, t, &actual, nullptr));
+                assert(rto_session_sample_v7(session, t, &expected, nullptr));
+                if (kind != Missing::edges && span > 1 && t > 59 && t < 59 + span) {
+                    const double x = (t - 59) / span;
+                    const double weight = x * x * (3 - 2 * x);
+                    if (kind != Missing::power && span <= 10) {
+                        expected.heart_rate_bpm = static_cast<int>(std::lround(155 - 25 * weight));
+                        expected.valid_fields |= RTO_VALID_HEART_RATE_BPM;
+                    }
+                    if (kind != Missing::heartRate && span <= 3) {
+                        expected.power_watts = static_cast<int>(std::lround(270 - 270 * weight));
+                        expected.valid_fields |= RTO_VALID_POWER_WATTS;
+                    }
+                }
+                assert(std::memcmp(&actual, &expected, sizeof(actual)) == 0);
+            }
+            rto_session_release_v1(session);
+        }
+    }
+
+    // The preceding downward slope contributes to the curve, but the flat
+    // right neighbor stops it at 130. A short stop must break both channels.
+    auto *trend = makeSession(6, Missing::trend);
+    auto *paused = makeSession(3, Missing::paused);
+    RTOTelemetrySnapshotV7 out{};
+    assert(rto_session_sample_mapped_v7(trend, 62, 62, &out, nullptr));
+    assert(out.heart_rate_bpm == 139);
+    for (double wall : {60.5, 59.75, 61.5, 60.0, 61.0}) {
+        const double active = wall - std::clamp(wall - 60.0, 0.0, 1.0);
+        assert(rto_session_sample_mapped_v7(paused, active, wall, &out, nullptr));
+        assert(out.heart_rate_bpm == 155 && out.power_watts == 270);
+    }
+    rto_session_release_v1(trend);
+    rto_session_release_v1(paused);
+
+    auto *steady = makeSession(3, Missing::steady);
+    auto *duplicate = makeSession(3, Missing::duplicate);
+    for (double t : {60.0, 61.5, 60.25, 61.0, 60.0}) {
+        assert(rto_session_sample_mapped_v7(steady, t, t, &out, nullptr));
+        assert((out.valid_fields & RTO_VALID_HEART_RATE_BPM) && out.heart_rate_bpm == 155);
+        assert((out.valid_fields & RTO_VALID_POWER_WATTS) && out.power_watts == 0);
+        RTOTelemetrySnapshotV7 original{};
+        assert(rto_session_sample_mapped_v7(duplicate, t, t, &out, nullptr));
+        assert(rto_session_sample_v7(duplicate, t, &original, nullptr));
+        assert(std::memcmp(&out, &original, sizeof(out)) == 0);
+    }
+    rto_session_release_v1(steady);
+    rto_session_release_v1(duplicate);
+}
+
 void checkSparseTimerPauseBoundaries() {
     for (const bool withLap : {false, true}) {
         const auto bytes = makeSummaryAfterResumeFIT(withLap);
@@ -1786,6 +1956,552 @@ void checkLapCaloriesAndSessionFallback() {
     }
 }
 
+void checkTrailingLapCalories() {
+    // The record clock reaches 32 s. The session timer can finish slightly
+    // earlier than the last lap timer, even with exactly matching totals.
+    const auto makeSession = [](std::uint32_t timerMs, std::uint16_t total,
+                                std::uint32_t lastStart, std::uint16_t lastCalories) {
+        std::vector<std::uint8_t> bytes;
+        appendRecordDefinition(bytes, {{253, 4, 6}});
+        appendPauseSessionDefinition(bytes);
+        appendLapSummaryDefinition(bytes, 3);
+        for (unsigned t = 0; t <= 32; ++t) appendTimestampOnlyRecord(bytes, 1000 + t);
+        if (lastStart) {
+            appendLapSummary(bytes, 3, 1008, 1000, 8000, 8000, 0, 4);
+            appendLapSummary(bytes, 3, 1016, 1008, 8000, 8000, 0, 26);
+        }
+        const auto lastMs = (32 - lastStart) * 1000;
+        appendLapSummary(bytes, 3, 1032, 1000 + lastStart, lastMs, lastMs, 0, lastCalories);
+        appendLapSummary(bytes, 2, 1032, 1000, 32000, timerMs, 0, total);
+        const auto fit = makeFIT(bytes);
+        auto *session = rto_session_create_from_bytes_v1(fit.data(), fit.size(), nullptr);
+        assert(session && rto_session_duration_v1(session) == 32);
+        return session;
+    };
+    const auto check = [](const RTOTelemetrySession *session, double t, double expected) {
+        RTOTelemetrySnapshotV7 sample{};
+        assert(rto_session_sample_mapped_v7(session, t, t, &sample, nullptr));
+        assert(sample.valid_fields & RTO_VALID_TOTAL_CALORIES);
+        assert(std::abs(sample.total_calories - expected) < 0.000001);
+    };
+    for (auto ms : {32000U, 31999U, 31500U, 30100U}) {
+        const double end = ms / 1000.0;
+        auto *single = makeSession(ms, 50, 0, 50);
+        auto *split = makeSession(ms, 50, 16, 20);
+        for (int frame = 32 * 30; frame >= 0; --frame) {
+            const double t = std::min(frame / 30.0, end);
+            check(single, frame / 30.0, 50 * t / end);
+            check(split, frame / 30.0, t <= 8 ? t / 2 : t <= 16 ? 4 + 26 * (t - 8) / 8
+                                                               : 30 + 20 * (t - 16) / (end - 16));
+        }
+        check(split, end, 50);
+        rto_session_release_v1(single);
+        rto_session_release_v1(split);
+    }
+    // The summary is not a ceiling for complete, normally timed laps.
+    auto *complete = makeSession(32000, 49, 16, 20);
+    check(complete, 16, 30);
+    check(complete, 24, 40);
+    check(complete, 32, 50);
+    rto_session_release_v1(complete);
+    // A rounded total still covers the tail when the lap ends late.
+    auto *rounded = makeSession(31500, 49, 16, 20);
+    check(rounded, 16, 30);
+    check(rounded, 31.5, 49);
+    check(rounded, 32, 49);
+    rto_session_release_v1(rounded);
+    // A separate lap starting at the session boundary is not covered.
+    auto *outside = makeSession(24000, 40, 24, 20);
+    check(outside, 24, 40);
+    check(outside, 32, 60);
+    rto_session_release_v1(outside);
+    // No positive supplement means the reported last lap must still count.
+    for (const std::uint16_t total : std::array<std::uint16_t, 3>{0xffff, 30, 25}) {
+        auto *session = makeSession(31500, total, 16, 20);
+        check(session, 32, 50);
+        rto_session_release_v1(session);
+    }
+}
+
+void checkPartialLapCalorieOverlap() {
+    constexpr std::uint16_t missing = UINT16_MAX;
+    const auto makeSession = [](std::uint32_t extraMs, std::uint16_t middle, std::uint16_t last,
+                                std::uint16_t total, std::uint32_t lastMs = 16000) {
+        std::vector<std::uint8_t> bytes;
+        appendRecordDefinition(bytes, {{253, 4, 6}});
+        appendPauseSessionDefinition(bytes);
+        appendLapSummaryDefinition(bytes, 3);
+        for (unsigned t = 0; t <= 32; ++t) appendTimestampOnlyRecord(bytes, 1000 + t);
+        appendLapSummary(bytes, 3, 1008, 1000, 8000, 8000, 0, 4);
+        appendLapSummary(bytes, 3, 1016, 1008, 8000 + extraMs, 8000 + extraMs, 0, middle);
+        appendLapSummary(bytes, 3, 1032, 1016, lastMs, lastMs, 0, last);
+        appendLapSummary(bytes, 2, 1032, 1000, 32000, 32000, 0, total);
+        const auto fit = makeFIT(bytes);
+        auto *session = rto_session_create_from_bytes_v1(fit.data(), fit.size(), nullptr);
+        assert(session);
+        return session;
+    };
+    const auto check = [](const RTOTelemetrySession *session, double t, double expected) {
+        RTOTelemetrySnapshotV7 sample{};
+        assert(rto_session_sample_mapped_v7(session, t, t, &sample, nullptr));
+        assert(sample.valid_fields & RTO_VALID_TOTAL_CALORIES);
+        assert(std::abs(sample.total_calories - expected) < 0.000001);
+    };
+    // A fractional timer end overlaps the next whole-second start. The
+    // overlap contributes only once, even with two adjacent missing laps.
+    for (auto ms : {0U, 1U, 29U, 999U}) {
+        auto *twoMissing = makeSession(ms, missing, missing, 40);
+        auto *oneMissing = makeSession(ms, missing, 7, 40);
+        const double boundary = 16 + ms / 1000.0;
+        for (int frame = 32 * 30; frame >= 0; --frame) {
+            const double t = frame / 30.0;
+            check(twoMissing, t, t <= 8 ? t / 2 : 4 + 36 * (t - 8) / 24);
+            check(oneMissing, t, t <= 8 ? t / 2 : t <= boundary ? 4 + 29 * (t - 8) / (boundary - 8)
+                                                               : 33 + 7 * (t - boundary) / (32 - boundary));
+        }
+        check(oneMissing, boundary, 33);
+        rto_session_release_v1(twoMissing);
+        rto_session_release_v1(oneMissing);
+    }
+    // A whole second of overlap, no usable remainder, or a measured zero
+    // must not enable supplementation that previously failed validation.
+    auto *large = makeSession(1000, missing, missing, 40);
+    check(large, 32, 4);
+    rto_session_release_v1(large);
+    for (const std::uint16_t total : std::array<std::uint16_t, 3>{missing, 10, 11}) {
+        auto *session = makeSession(29, missing, 7, total);
+        check(session, 20, 7.5);
+        check(session, 32, 11);
+        rto_session_release_v1(session);
+    }
+    auto *complete = makeSession(29, 0, 7, 40, 15000);
+    check(complete, 16.029, 4);
+    check(complete, 32, 11);
+    rto_session_release_v1(complete);
+}
+
+void checkCorosDuplicateStrengthCalories() {
+    struct Summary {
+        std::uint32_t start = 1000, end = 1032, elapsed = 32000, timer = 32000;
+        std::uint16_t calories = 40;
+        std::uint8_t sport = 10, subSport = 20;
+        std::uint32_t distance = UINT32_MAX;
+    };
+    struct Activity {
+        Summary session;
+        std::vector<Summary> laps{{}, {}};
+        std::uint16_t manufacturer = 294;
+        std::uint8_t fileType = 4;
+        bool extraSession = false, extraFileID = false, pause = false;
+        bool timerBounds = false, setMessage = false, recordCalories = false;
+        std::uint8_t stopType = 4;
+        std::uint32_t last = 1032;
+    };
+    const auto load = [](const Activity &a) {
+        std::vector<std::uint8_t> bytes{0x44, 0, 0, 0, 0, 2, 0, 1, 0, 1, 2, 0x84, 4, a.fileType};
+        appendUInt16(bytes, a.manufacturer);
+        if (a.extraFileID) bytes.insert(bytes.end(), {4, 4, 1, 0});
+        appendRecordDefinition(bytes, {{253, 4, 6}});
+        if (a.timerBounds || a.pause) {
+            appendPauseEventDefinition(bytes);
+            appendTimerEvent(bytes, 1000, 0);
+        }
+        if (a.pause) {
+            appendTimerEvent(bytes, 1008, 1);
+            appendTimerEvent(bytes, 1018, 0);
+        }
+        for (unsigned time = 1000; time <= a.last; ++time) {
+            if (!a.pause || time <= 1008 || time >= 1018) appendTimestampOnlyRecord(bytes, time);
+        }
+        if (a.timerBounds) appendTimerEvent(bytes, a.last, a.stopType);
+        if (a.setMessage) bytes.insert(bytes.end(), {0x45, 0, 0, 225, 0, 1, 5, 1, 0, 5, 1});
+        if (a.recordCalories) {
+            appendRecordDefinition(bytes, {{253, 4, 6}, {33, 2, 4}});
+            appendTimestampOnlyRecord(bytes, a.last);
+            appendUInt16(bytes, 40);
+        }
+        // Both session and lap explicitly identify training / strength training.
+        bytes.insert(bytes.end(), {0x42, 0, 0, 18, 0, 8, 253, 4, 6, 2, 4, 6, 7, 4, 6,
+                                   8, 4, 6, 9, 4, 6, 11, 2, 4, 5, 1, 0, 6, 1, 0,
+                                   0x43, 0, 0, 19, 0, 8, 253, 4, 6, 2, 4, 6, 7, 4, 6,
+                                   8, 4, 6, 9, 4, 6, 11, 2, 4, 25, 1, 0, 39, 1, 0});
+        const auto add = [&](std::uint8_t type, const Summary &s) {
+            appendLapSummary(bytes, type, s.end, s.start, s.elapsed, s.timer, s.distance, s.calories);
+            bytes.insert(bytes.end(), {s.sport, s.subSport});
+        };
+        for (const auto &lap : a.laps) add(3, lap);
+        add(2, a.session);
+        if (a.extraSession) add(2, a.session);
+        const auto fit = makeFIT(bytes);
+        auto *session = rto_session_create_from_bytes_v1(fit.data(), fit.size(), nullptr);
+        assert(session);
+        return session;
+    };
+    const auto check = [&](const Activity &a, double expected, bool checkCurve = false) {
+        auto *session = load(a);
+        const auto expect = [&](double active, double wall, double calories) {
+            RTOTelemetrySnapshotV7 sample{};
+            assert(rto_session_sample_mapped_v7(session, active, wall, &sample, nullptr));
+            assert(sample.valid_fields & RTO_VALID_TOTAL_CALORIES);
+            assert(std::abs(sample.total_calories - calories) < 0.000001);
+        };
+        expect(rto_session_duration_v1(session), rto_session_wall_duration_v1(session), expected);
+        if (checkCurve) {
+            assert(rto_session_duration_v1(session) == 32);
+            expect(0, 0, 0);
+            expect(8, 8, 10);
+            if (a.pause) expect(8, 17.5, 10);
+            expect(16.5, a.pause ? 26.5 : 16.5, 20.625);
+            for (std::size_t i = 0; i < rto_series_sample_count_v1(session); ++i) {
+                RTOCoreSampleV1 stored{};
+                assert(rto_series_copy_sample_v1(session, i, &stored));
+                const auto &s = stored.telemetry;
+                assert(s.valid_fields & RTO_VALID_TOTAL_CALORIES);
+                assert(std::abs(s.total_calories - 40 * s.elapsed_seconds / 32) < 0.000001);
+            }
+        }
+        rto_session_release_v1(session);
+    };
+
+    check({}, 40, true);
+    Activity paused;
+    paused.pause = true;
+    paused.last = paused.session.end = 1042;
+    paused.session.elapsed = 42000;
+    paused.laps.assign(2, paused.session);
+    check(paused, 40, true);
+
+    Activity other;
+    other.manufacturer = 1;
+    check(other, 80);
+    other = {};
+    other.fileType = 5;
+    check(other, 80);
+    other = {};
+    other.extraFileID = true;
+    check(other, 80);
+    other = {};
+    other.extraSession = true;
+    check(other, 80);
+    other = {};
+    other.last = 1033;
+    check(other, 80);
+    // Even identical, full-length laps must be left alone in other activities.
+    for (const auto &classification : {std::pair{1, 0}, std::pair{2, 0}, std::pair{10, 26},
+                                       std::pair{10, 255}, std::pair{1, 20}}) {
+        Activity differentSport;
+        differentSport.session.sport = static_cast<std::uint8_t>(classification.first);
+        differentSport.session.subSport = static_cast<std::uint8_t>(classification.second);
+        differentSport.laps.assign(2, differentSport.session);
+        check(differentSport, 80);
+    }
+    for (auto field : {&Summary::timer, &Summary::elapsed}) {
+        Activity missing;
+        missing.session.*field = UINT32_MAX;
+        missing.laps.assign(2, missing.session);
+        check(missing, 80);
+    }
+    Activity zero;
+    zero.session.calories = 0;
+    zero.laps.assign(2, zero.session);
+    check(zero, 0);
+
+    for (auto index : {0, 1, 2}) {
+        Activity changed;
+        auto &summary = index == 2 ? changed.session : changed.laps[index];
+        summary.subSport = 0xFF;
+        check(changed, 80);
+        summary = {};
+        summary.sport = 1;
+        check(changed, 80);
+        summary = {};
+        summary.start = index == 2 ? 1001 : 999;
+        check(changed, 80);
+        summary = {};
+        summary.end = 1031;
+        check(changed, 80);
+        summary = {};
+        summary.elapsed = 31999;
+        check(changed, 80);
+        summary = {};
+        summary.timer = index == 2 ? 32001 : 31999;
+        check(changed, 80);
+        summary = {};
+        summary.distance = 100;
+        check(changed, 80);
+        summary = {};
+        summary.calories = 39;
+        check(changed, index == 2 ? 80 : 79);
+        summary.calories = 0;
+        check(changed, index == 2 ? 80 : 40);
+        summary.calories = 0xFFFF;
+        check(changed, index == 2 ? 80 : 40);
+    }
+    Activity groups;
+    groups.laps = {{1000, 1016, 16000, 16000, 12}, {1016, 1032, 16000, 16000, 28}};
+    check(groups, 40);
+    groups.laps.push_back(groups.session); // Work intervals followed by a rollup.
+    check(groups, 80);
+    groups.laps = {groups.laps[0], groups.laps[0], groups.laps[1], groups.laps[1]};
+    check(groups, 80); // Paired sets are outside this correction.
+    groups.laps = {{}, {}, {1000, UINT32_MAX, 32000, 32000, 0xFFFF}};
+    check(groups, 80); // Do not ignore a third, incomplete lap.
+
+    // Each work/rest pair is followed by a shifted copy of the work and
+    // the very same rest. The timers sum to exactly 32 s before duplication.
+    Activity paired;
+    paired.timerBounds = true;
+    paired.laps = {{1000, 1010, 10240, 10240, 12}, {1010, 1014, 3920, 3920, UINT16_MAX},
+                   {1004, 1014, 10240, 10240, 12}, {1010, 1014, 3920, 3920, UINT16_MAX},
+                   {1014, 1027, 12550, 12550, 28}, {1027, 1032, 5290, 5290, UINT16_MAX},
+                   {1020, 1032, 12550, 12550, 28}, {1027, 1032, 5290, 5290, UINT16_MAX}};
+    const auto read = [](auto *session, double t) {
+        RTOTelemetrySnapshotV7 sample{};
+        assert(rto_session_sample_mapped_v7(session, t, t, &sample, nullptr));
+        assert(sample.valid_fields & RTO_VALID_TOTAL_CALORIES);
+        return sample.total_calories;
+    };
+    const auto checkGroups = [&](const Activity &activity, auto expected) {
+        auto *session = load(activity);
+        const int duration = static_cast<int>(activity.last - activity.session.start);
+        assert(rto_session_duration_v1(session) == duration && rto_session_wall_duration_v1(session) == duration);
+        for (int frame = duration * 30; frame >= 0; --frame) {
+            const double t = frame / 30.0;
+            assert(std::abs(read(session, t) - expected(t)) < 1e-8);
+        }
+        for (std::size_t i = 0; i < rto_series_sample_count_v1(session); ++i) {
+            RTOCoreSampleV1 stored{};
+            assert(rto_series_copy_sample_v1(session, i, &stored));
+            const auto &s = stored.telemetry;
+            assert(s.valid_fields & RTO_VALID_TOTAL_CALORIES);
+            assert(std::abs(s.total_calories - expected(s.elapsed_seconds)) < 1e-8);
+        }
+        rto_session_release_v1(session);
+    };
+    for (int first : {12, 20}) { // Two distinct sets can burn the same calories.
+        auto activity = paired;
+        for (int i : {0, 2, 4, 6}) {
+            activity.laps[i].calories = static_cast<std::uint16_t>(i < 4 ? first : 40 - first);
+        }
+        checkGroups(activity, [first](double t) {
+            return first * std::clamp(t / 10, 0.0, 1.0)
+                + (40 - first) * std::clamp((t - 14) / 13, 0.0, 1.0);
+        });
+    }
+    // Stopping immediately after the last set leaves two identical work
+    // laps with no following rest. Count the last set through its final frame.
+    auto twoSets = paired;
+    twoSets.laps.resize(4);
+    twoSets.laps.insert(twoSets.laps.end(), 2, Summary{1014, 1032, 17840, 17840, 28});
+    checkGroups(twoSets, [](double t) {
+        return 12 * std::clamp(t / 10, 0.0, 1.0) + 28 * std::clamp((t - 14) / 18, 0.0, 1.0);
+    });
+    auto threeSets = paired;
+    threeSets.last = threeSets.session.end = 1040;
+    threeSets.session.timer = threeSets.session.elapsed = 40350;
+    threeSets.session.calories = 68;
+    threeSets.laps.insert(threeSets.laps.end(), 2, Summary{1032, 1040, 8350, 8350, 28});
+    checkGroups(threeSets, [](double t) {
+        return 12 * std::clamp(t / 10, 0.0, 1.0) + 28 * std::clamp((t - 14) / 13, 0.0, 1.0)
+            + 28 * std::clamp((t - 32) / 8, 0.0, 1.0);
+    });
+
+    // The last two laps summarize all work and all rest respectively.
+    // They overlap the earlier details and both end at the session boundary.
+    auto rollup = paired;
+    rollup.laps = {paired.laps[0], paired.laps[1], paired.laps[4], paired.laps[5],
+                   {1009, 1032, 22790, 22790, 40}, {1023, 1032, 9210, 9210, UINT16_MAX}};
+    for (int first : {12, 20}) {
+        auto activity = rollup;
+        activity.laps[0].calories = static_cast<std::uint16_t>(first);
+        activity.laps[2].calories = static_cast<std::uint16_t>(40 - first);
+        checkGroups(activity, [first](double t) {
+            return first * std::clamp(t / 10, 0.0, 1.0)
+                + (40 - first) * std::clamp((t - 14) / 13, 0.0, 1.0);
+        });
+    }
+    auto longerRollup = rollup;
+    longerRollup.last = longerRollup.session.end = 1043;
+    longerRollup.session.timer = longerRollup.session.elapsed = 43400;
+    longerRollup.session.calories = 49;
+    longerRollup.laps.resize(4);
+    longerRollup.laps.insert(longerRollup.laps.end(), {
+        {1032, 1040, 8350, 8350, 9}, {1040, 1043, 3050, 3050, UINT16_MAX},
+        {1012, 1043, 31140, 31140, 49}, {1031, 1043, 12260, 12260, UINT16_MAX}});
+    checkGroups(longerRollup, [](double t) {
+        return 12 * std::clamp(t / 10, 0.0, 1.0) + 28 * std::clamp((t - 14) / 13, 0.0, 1.0)
+            + 9 * std::clamp((t - 32) / 8, 0.0, 1.0);
+    });
+
+    // Ambiguous inputs must keep the ordinary lap curve, including its interior.
+    const auto unchanged = [&](auto mutate, const Activity *source = nullptr) {
+        auto activity = source ? *source : paired;
+        mutate(activity);
+        auto *actual = load(activity);
+        activity.manufacturer = 1;
+        auto *ordinary = load(activity);
+        for (double t = 0; t <= rto_session_duration_v1(actual); t += 0.25) {
+            assert(read(actual, t) == read(ordinary, t));
+        }
+        rto_session_release_v1(ordinary);
+        rto_session_release_v1(actual);
+    };
+    auto garmin = paired;
+    garmin.manufacturer = 1;
+    // The ordinary curve still counts the shifted lap from 26.55 to 32.55.
+    check(garmin, 52 + 28 * 5.45 / 6);
+    unchanged([](auto &a) { a.fileType = 5; });
+    unchanged([](auto &a) { a.extraFileID = true; });
+    unchanged([](auto &a) { a.extraSession = true; });
+    unchanged([](auto &a) { a.setMessage = true; });
+    unchanged([](auto &a) { a.recordCalories = true; });
+    unchanged([](auto &a) { a.pause = true; });
+    unchanged([](auto &a) { a.timerBounds = false; });
+    unchanged([](auto &a) { a.last = 1033; });
+    unchanged([](auto &a) { a.session.distance = 0; });
+    unchanged([](auto &a) { a.session.calories++; });
+    unchanged([](auto &a) { a.session.timer = ++a.session.elapsed; });
+    unchanged([](auto &a) { a.session.sport = 1; });
+    unchanged([](auto &a) { a.session.subSport = 26; });
+    unchanged([](auto &a) { a.laps[3].sport = 2; });
+    unchanged([](auto &a) { a.laps[1].subSport = 255; });
+    unchanged([](auto &a) { a.laps[6].distance = 1; });
+    unchanged([](auto &a) { a.laps[7].calories = 0; });
+    unchanged([](auto &a) { a.laps[2].calories--; });
+    unchanged([](auto &a) { a.laps[6].timer++; });
+    unchanged([](auto &a) { a.laps[1].elapsed++; });
+    unchanged([](auto &a) { a.laps[5].start++; });
+    unchanged([](auto &a) { a.laps[2].start = 1000; });
+    unchanged([](auto &a) { a.laps[4].start = 1015; });
+    unchanged([](auto &a) { a.laps[6].end = 1031; });
+    unchanged([](auto &a) { a.laps[3].end--; });
+    unchanged([](auto &a) { a.laps[1].calories = a.laps[3].calories = 0; });
+    unchanged([](auto &a) { a.laps.resize(6); });
+    unchanged([](auto &a) { a.laps.push_back(a.session); });
+    unchanged([](auto &a) { a.laps.push_back({1000, UINT32_MAX, 0, 0, UINT16_MAX}); });
+    for (const auto *direct : {&twoSets, &threeSets}) {
+        unchanged([](auto &a) { a.session.calories--; }, direct);
+        unchanged([](auto &a) { a.session.timer = ++a.session.elapsed; }, direct);
+        unchanged([](auto &a) { a.laps.back().timer = ++a.laps.back().elapsed; }, direct);
+        unchanged([](auto &a) { a.laps.back().calories--; }, direct);
+        unchanged([](auto &a) { a.laps.back().start--; }, direct);
+        unchanged([](auto &a) { a.laps.back().end--; }, direct);
+        unchanged([](auto &a) { a.laps[2].calories++; }, direct);
+        unchanged([](auto &a) { a.laps[1].calories = a.laps[3].calories = 0; }, direct);
+        unchanged([](auto &a) { a.laps.back().subSport = 26; }, direct);
+        unchanged([](auto &a) { a.session.sport = 1; }, direct);
+        unchanged([](auto &a) { a.pause = true; }, direct);
+        unchanged([](auto &a) { a.stopType = 1; }, direct);
+        unchanged([](auto &a) { a.recordCalories = true; }, direct);
+        unchanged([](auto &a) { a.setMessage = true; }, direct);
+        unchanged([](auto &a) { a.laps.pop_back(); }, direct);
+        unchanged([](auto &a) { a.laps.push_back({1000, UINT32_MAX, 0, 0, UINT16_MAX}); }, direct);
+    }
+    unchanged([](auto &a) { a.laps[4].start = a.laps[5].start = 1013; }, &twoSets);
+    unchanged([](auto &a) { a.laps[4].end = a.laps[5].end = 1031; }, &twoSets);
+    unchanged([](auto &a) { a.laps[8].calories = a.laps[9].calories = 0; a.session.calories = 40; }, &threeSets);
+    for (const auto *source : {&rollup, &longerRollup}) {
+        unchanged([](auto &a) { a.setMessage = true; }, source);
+        unchanged([](auto &a) { a.recordCalories = true; }, source);
+        unchanged([](auto &a) { a.pause = true; }, source);
+        unchanged([](auto &a) { a.stopType = 1; }, source);
+        unchanged([](auto &a) { a.session.subSport = 26; }, source);
+        unchanged([](auto &a) { a.laps.back().sport = 1; }, source);
+        unchanged([](auto &a) { a.laps[0].distance = 0; }, source);
+        unchanged([](auto &a) { a.session.calories++; }, source);
+        unchanged([](auto &a) { a.laps[0].calories--; }, source);
+        unchanged([](auto &a) { a.laps[1].calories = 0; }, source);
+        unchanged([](auto &a) { a.laps.back().calories = 0; }, source);
+        unchanged([](auto &a) { a.laps[a.laps.size() - 2].calories--; }, source);
+        unchanged([](auto &a) { a.laps[2].start++; }, source);
+        unchanged([](auto &a) { a.laps.back().end++; }, source);
+        unchanged([](auto &a) { a.session.timer = ++a.session.elapsed; }, source);
+        unchanged([](auto &a) { a.laps.back().timer = ++a.laps.back().elapsed; }, source);
+        // A millisecond assigned to the wrong category leaves the grand total intact.
+        unchanged([](auto &a) {
+            a.laps[0].timer = ++a.laps[0].elapsed;
+            a.laps[1].timer = --a.laps[1].elapsed;
+        }, source);
+        unchanged([](auto &a) { a.laps.push_back({1000, UINT32_MAX, 0, 0, UINT16_MAX}); }, source);
+    }
+    unchanged([](auto &a) { a.laps[3].end++; }, &rollup);
+    unchanged([](auto &a) { a.laps[4].end--; }, &rollup);
+    unchanged([](auto &a) { a.laps[0].calories = 0; a.laps[2].calories = 40; }, &rollup);
+    unchanged([](auto &a) {
+        a.session.sport = 2;
+        for (auto &lap : a.laps) lap.sport = 2;
+    }, &rollup);
+}
+
+void checkSingleZeroLapCalories() {
+    struct Summary {
+        std::uint32_t start = 1000, elapsed = 32000, timer = 32000, distance = 9600;
+        std::uint16_t calories = 0;
+    };
+    const auto check = [](Summary lap, Summary activity, double expected,
+                          unsigned lastRecord = 32, bool repeatActivity = false) {
+        std::vector<std::uint8_t> bytes;
+        appendRecordDefinition(bytes, {{253, 4, 6}});
+        appendPauseSessionDefinition(bytes);
+        appendLapSummaryDefinition(bytes, 3);
+        for (unsigned i = 0; i <= lastRecord; ++i) appendTimestampOnlyRecord(bytes, 1000 + i);
+        const auto add = [&](std::uint8_t type, const Summary &s) {
+            appendLapSummary(bytes, type, 1032, s.start, s.elapsed, s.timer, s.distance, s.calories);
+        };
+        add(3, lap);
+        add(2, activity);
+        if (repeatActivity) add(2, activity);
+        const auto fit = makeFIT(bytes);
+        auto *session = rto_session_create_from_bytes_v1(fit.data(), fit.size(), nullptr);
+        assert(session && rto_session_duration_v1(session) == 32);
+        for (const double t : {32.0, 0.0, 7.25, 16.0, 31.75}) {
+            RTOTelemetrySnapshotV7 sample{};
+            assert(rto_session_sample_mapped_v7(session, t, t, &sample, nullptr));
+            assert(sample.valid_fields & RTO_VALID_TOTAL_CALORIES);
+            assert(std::abs(sample.total_calories - expected * t / 32) < 0.000001);
+        }
+        // Stored samples and the interpolated display must use the same curve.
+        for (std::size_t i = 0; i < rto_series_sample_count_v1(session); ++i) {
+            RTOCoreSampleV1 stored{};
+            assert(rto_series_copy_sample_v1(session, i, &stored));
+            const auto &s = stored.telemetry;
+            assert(s.valid_fields & RTO_VALID_TOTAL_CALORIES);
+            assert(std::abs(s.total_calories - expected * s.elapsed_seconds / 32) < 0.000001);
+        }
+        rto_session_release_v1(session);
+    };
+    Summary total;
+    total.calories = 40;
+    check({}, {}, 0);
+    Summary missing;
+    missing.calories = 0xFFFF;
+    check({}, missing, 0);
+    Summary reported;
+    reported.calories = 7;
+    check(reported, total, 7);
+    check({}, total, 0, 32, true);
+    // Even when mapped endpoints coincide, require all four original fields.
+    check({999}, total, 0);
+    check({1000, 31999}, total, 0);
+    check({1000, 32000, 32001}, total, 40); // Existing uncovered-session fallback.
+    check({1000, 32000, 32000, 9599}, total, 0);
+    for (const auto field : {&Summary::start, &Summary::elapsed, &Summary::timer, &Summary::distance}) {
+        Summary lap, activity = total;
+        lap.*field = activity.*field = UINT32_MAX;
+        check(lap, activity, 0);
+    }
+    for (const auto field : {&Summary::elapsed, &Summary::distance}) {
+        Summary lap, activity = total;
+        lap.*field = activity.*field = 0;
+        check(lap, activity, 0);
+    }
+    Summary shortLap, shortActivity = total;
+    shortLap.timer = shortActivity.timer = 31999;
+    check(shortLap, shortActivity, 0);
+    check({}, total, 40);
+    check({}, total, 40, 31); // The existing summary tail supplies the last second.
+}
+
 void checkPartialLapCaloriesUseSessionTotals() {
     for (const auto mode : {"first", "middle", "last", "duplicate", "contained"}) {
         std::vector<std::uint8_t> bytes;
@@ -1829,6 +2545,8 @@ void checkPartialLapCaloriesUseSessionTotals() {
         {{{5, missing}, {5, 8}}, 2, {{5, 0}, {7.5, 4}, {10, 8}}},
         {{{2, missing}, {3, missing}, {5, missing}}, 10, {{2, 2}, {5, 5}, {10, 10}}},
         {{{5, 0}, {5, missing}}, 10, {{5, 0}, {7.5, 5}, {10, 10}}},
+        {{{5, 0}, {5, 0}}, 10, {{5, 0}, {7.5, 0}, {10, 0}}},
+        {{{8, 4}, {8, 0}, {16, 7}}, 40, {{8, 4}, {12, 4}, {16, 4}, {24, 7.5}, {32, 11}}},
         {{{5, 4}, {5, 2}}, 10, {{5, 4}, {7.5, 5}, {10, 6}}},
     };
     for (const auto &fixture : fixtures) {
@@ -2491,6 +3209,56 @@ std::vector<std::uint8_t> makeSparseHeartRateAltitudeFIT() {
     return makeFIT(data);
 }
 
+void checkCooldownReadings() {
+    for (const bool summary : {false, true}) {
+        for (const bool heartRate : {false, true}) {
+            // With a summary, leave more than the interpolation gap between
+            // the last moving point and a fractional activity end.
+            const std::uint32_t stop = summary ? 60 : 80;
+            const double end = summary ? 100.25 : 100;
+            std::vector<std::uint8_t> data;
+            appendRecordDefinition(data, {{253, 4, 6}, {3, 1, 2}, {4, 1, 2}, {5, 4, 6},
+                                          {6, 2, 4}, {7, 2, 4}});
+            for (std::uint32_t t = 0; t <= 100; ++t) {
+                const bool resting = t > stop;
+                data.push_back(0);
+                appendUInt32(data, 1'000 + t);
+                data.push_back(!resting ? 155 : heartRate ? 152 : 0xff);
+                data.push_back(resting ? 0xff : 80);
+                appendUInt32(data, std::min(stop, t) * 300);
+                appendUInt16(data, resting ? 0 : 3'000);
+                appendUInt16(data, !resting ? 350 : heartRate ? 0xffff : 0);
+            }
+            // An empty trailer must not extend the activity, even when a
+            // resampled point between records carries the last sensor value.
+            appendRecordDefinition(data, {{253, 4, 6}});
+            data.push_back(0);
+            appendUInt32(data, 1'103);
+            if (summary) {
+                appendSessionTailDefinition(data, true);
+                appendTailSession(data, 1'100, 1'000, 100'250, 100'250, stop * 300, true);
+            }
+            const auto bytes = makeFIT(data);
+            auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+            assert(session);
+            assert(rto_session_duration_v1(session) == end);
+            assert(rto_session_wall_duration_v1(session) == end);
+            RTOTelemetrySnapshotV7 sample{};
+            assert(rto_session_sample_mapped_v7(session, stop, stop, &sample, nullptr));
+            assert(sample.heart_rate_bpm == 155 && sample.power_watts == 350);
+            for (double t : {stop + 1.0, 95.0, 100.0, end}) {
+                assert(rto_session_sample_mapped_v7(session, t, t, &sample, nullptr));
+                assert(!(sample.valid_fields & RTO_VALID_CADENCE_SPM));
+                assert(bool(sample.valid_fields & RTO_VALID_HEART_RATE_BPM) == heartRate);
+                assert(bool(sample.valid_fields & RTO_VALID_POWER_WATTS) == !heartRate);
+                if (heartRate) assert(sample.heart_rate_bpm == 152);
+                else assert(sample.power_watts == 0);
+            }
+            rto_session_release_v1(session);
+        }
+    }
+}
+
 void checkNumericThresholdAndSparseTailRegressions() {
     const auto open = [](const auto &bytes) {
         auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
@@ -2723,6 +3491,7 @@ bool writeParityFixtures(const std::filesystem::path &directory) {
         {"unit-resume", makeResumeCatchUpFIT()},
         {"unit-basic", makeSyntheticFIT()}, {"unit-tail-offset", makeSessionTailFIT()},
         {"pause", makePausedFIT()}, {"long-pause", makePausedFIT(1, 300)},
+        {"pause-no-stop-record", makeMappedPauseFIT(1, 0)},
         {"sparse-two-pauses", makeSparseTimerPauseFIT(SparseTimerPauses::two)},
         {"summary-after-resume", makeSummaryAfterResumeFIT()},
         {"sparse-terminal-pause", makeSparseTimerPauseFIT(SparseTimerPauses::terminalSecond)},
@@ -2858,6 +3627,104 @@ void checkBytesLoadingContractsAndFileParity() {
 
 } // namespace
 
+void checkFitWeatherReports() {
+    rto::tests::StrydFITOptions options;
+    options.watchWeather = true;
+    auto bytes = rto::tests::strydFIT(options);
+    auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+    assert(session);
+    constexpr double start = 631066600;
+    constexpr uint64_t mask = RTO_VALID_TEMPERATURE_CELSIUS | RTO_VALID_FIT_HUMIDITY_PERCENT;
+    assert((rto_session_available_fields_v1(session) & mask) == mask);
+    int32_t t = 42, h = 42;
+    assert(rto_session_fit_weather_v1(session, start + 6, &t, &h) == mask && t == -2 && h == 82);
+    assert(rto_session_fit_weather_v1(session, start + 4, &t, &h) == mask && t == -2 && h == 0);
+    assert(rto_session_fit_weather_v1(session, start, &t, &h) == mask && t == 0 && h == 0);
+    assert(rto_session_fit_weather_v1(session, start + 21608, &t, &h) == RTO_VALID_FIT_HUMIDITY_PERCENT);
+    assert(t == 0 && h == 82);
+    assert(!rto_session_fit_weather_v1(session, start + 21609, &t, &h) && !t && !h);
+    assert(!rto_session_fit_weather_v1(session, std::numeric_limits<double>::quiet_NaN(), &t, &h));
+    assert(!rto_session_fit_weather_v1(nullptr, start, nullptr, nullptr));
+    rto_session_release_v1(session);
+}
+
+void checkSportAndWeatherAfterTrim() {
+    // Identical records let us check each piece of session metadata in isolation.
+    const auto trimmed = [](std::uint8_t sport, std::uint8_t temperature, std::uint8_t humidity) {
+        std::vector<std::uint8_t> data{0x41, 0, 0, 18, 0, 1, 5, 1, 0, 1, sport};
+        appendRecordDefinition(data, {{253, 4, 0x86}, {3, 1, 2}});
+        for (const auto time : {1000U, 1004U}) {
+            data.push_back(0);
+            appendUInt32(data, time);
+            data.push_back(150);
+        }
+        data.insert(data.end(), {0x42, 0, 0, 128, 0, 3, 253, 4, 0x86, 1, 1, 1, 7, 1, 2, 2});
+        appendUInt32(data, 1002);
+        data.insert(data.end(), {temperature, humidity});
+        const auto bytes = makeFIT(data);
+        auto *source = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+        assert(source);
+        auto *result = rto_series_trim_v1(source, 1, 3, true, nullptr);
+        rto_session_release_v1(source);
+        assert(result && rto_series_duration_v1(result) == 2);
+        return result;
+    };
+    auto *reference = trimmed(1, 0, 82);
+    std::uint8_t sport = 0;
+    assert(rto_series_sport_v1(reference, &sport) && sport == 1);
+    int32_t temperature = 42, humidity = 42;
+    assert(rto_session_fit_weather_v1(reference, 631066602, &temperature, &humidity)
+        == (RTO_VALID_TEMPERATURE_CELSIUS | RTO_VALID_FIT_HUMIDITY_PERCENT));
+    assert(temperature == 0 && humidity == 82);
+    for (auto *other : {trimmed(2, 0, 82), trimmed(1, 1, 82), trimmed(1, 0, 81)}) {
+        assert(!rto_series_equal_v1(reference, other));
+        rto_session_release_v1(other);
+    }
+    auto *same = trimmed(1, 0, 82);
+    assert(rto_series_equal_v1(reference, same));
+    rto_session_release_v1(same);
+    rto_session_release_v1(reference);
+}
+
+void checkStrydWeatherSnapshotV7() {
+    constexpr uint64_t temp = RTO_VALID_STRYD_TEMPERATURE_CELSIUS;
+    constexpr uint64_t humidity = RTO_VALID_STRYD_HUMIDITY_PERCENT;
+    rto::tests::StrydFITOptions options;
+    options.weather = true;
+    options.values = {240, 0, 100, 120, 99};
+    for (bool known : {true, false}) {
+        options.knownApplication = known;
+        const auto bytes = rto::tests::strydFIT(options);
+        auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
+        assert(session);
+        const auto mask = temp | humidity;
+        assert((rto_session_available_fields_v1(session) & mask) == (known ? mask : 0));
+        for (double time : {4.0, 0.0, 1.5, 2.0, 6.0, 8.0, 0.0}) {
+            RTOTelemetrySnapshotV6 prev{};
+            RTOTelemetrySnapshotV7 next{};
+            assert(rto_session_sample_v6(session, time, &prev, nullptr));
+            assert(rto_session_sample_v7(session, time, &next, nullptr));
+            assert(next.abi_version == 7 && next.struct_size == 208);
+            assert((next.valid_fields & ~mask) == prev.valid_fields);
+            assert(std::memcmp(reinterpret_cast<char *>(&prev) + 16,
+                reinterpret_cast<char *>(&next) + 16, sizeof(prev) - 16) == 0);
+            assert(next.temperature_celsius == 29);
+            if (!known || time == 4) {
+                assert(!(next.valid_fields & mask));
+            } else if (time == 6) {
+                assert((next.valid_fields & mask) == temp && next.stryd_temperature_celsius == -4);
+            } else if (time == 8) {
+                assert((next.valid_fields & mask) == humidity && next.stryd_humidity_percent == 75);
+            } else {
+                assert((next.valid_fields & mask) == mask);
+                assert(next.stryd_temperature_celsius == (time == 0 ? 26 : 0));
+                assert(next.stryd_humidity_percent == (time == 0 ? 100 : 0));
+            }
+        }
+        rto_session_release_v1(session);
+    }
+}
+
 void checkStrydPowerSnapshotV6() {
     const auto bytes = rto::tests::strydFIT();
     auto *session = rto_session_create_from_bytes_v1(bytes.data(), bytes.size(), nullptr);
@@ -2894,6 +3761,9 @@ int main(int argc, char *argv[]) {
     }
     if (argc != 1) return 2;
     checkStrydPowerSnapshotV6();
+    checkStrydWeatherSnapshotV7();
+    checkFitWeatherReports();
+    checkSportAndWeatherAfterTrim();
     checkBytesLoadingContractsAndFileParity();
     checkRunningDynamicsFixtureValues();
     checkRunningDynamicsInterpolation();
@@ -2901,9 +3771,14 @@ int main(int argc, char *argv[]) {
     checkSeriesParityRegressions();
     checkSparseTimerPauseBoundaries();
     checkTerminalTimerPauseBoundaries();
+    checkTrailingLapCalories();
+    checkPartialLapCalorieOverlap();
+    checkCorosDuplicateStrengthCalories();
+    checkSingleZeroLapCalories();
     checkPartialLapCaloriesUseSessionTotals();
     checkMultiSessionDistanceTotals();
     checkLongitudeInterpolationAcrossDateLine();
+    checkCooldownReadings();
     checkNumericThresholdAndSparseTailRegressions();
     TemporaryFIT file;
     RTOCoreErrorV1 error{};
@@ -2959,6 +3834,8 @@ int main(int argc, char *argv[]) {
     checkSparseFieldValidityAndInterpolation();
     checkRecordingGapValidity();
     checkLongTimerPauseIsNotRecordingGap();
+    checkMappedPauseReadings();
+    checkMappedSensorGaps();
     checkFractionalCadenceParity();
     checkCadenceDropoutEndpoints();
     checkMissingFieldAvailabilityAndAltitudeValidity();

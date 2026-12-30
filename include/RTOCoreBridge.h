@@ -21,6 +21,7 @@ extern "C" {
 #define RTO_CORE_SNAPSHOT_ABI_VERSION_V4 4u
 #define RTO_CORE_SNAPSHOT_ABI_VERSION_V5 5u
 #define RTO_CORE_SNAPSHOT_ABI_VERSION_V6 6u
+#define RTO_CORE_SNAPSHOT_ABI_VERSION_V7 7u
 #define RTO_CORE_ERROR_MESSAGE_CAPACITY 256u
 
 typedef struct RTOTelemetrySession RTOTelemetrySession;
@@ -234,6 +235,48 @@ typedef struct RTOTelemetrySnapshotV6 {
     int32_t reserved_i32_v6;
 } RTOTelemetrySnapshotV6;
 
+/* V7 retains the standard record temperature and appends both Stryd readings. */
+typedef enum RTOValidFieldV7 {
+    RTO_VALID_STRYD_TEMPERATURE_CELSIUS = UINT64_C(1) << 28,
+    RTO_VALID_STRYD_HUMIDITY_PERCENT = UINT64_C(1) << 29
+} RTOValidFieldV7;
+
+typedef struct RTOTelemetrySnapshotV7 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t valid_fields;
+    double elapsed_seconds;
+    double speed_mps;
+    double distance_m;
+    double latitude;
+    double longitude;
+    double altitude_m;
+    double total_ascent_m;
+    int32_t heart_rate_bpm;
+    int32_t cadence_spm;
+    int32_t power_watts;
+    int32_t reserved_i32;
+    double total_calories;
+    double timestamp_unix_seconds;
+    int32_t temperature_celsius;
+    int32_t reserved_i32_v3;
+    double vertical_oscillation_cm;
+    double ground_contact_time_ms;
+    double ground_contact_time_percent;
+    double ground_contact_time_balance_percent;
+    double vertical_ratio_percent;
+    double respiration_rate_breaths_per_minute;
+    double step_speed_loss_percent;
+    int32_t form_power_watts;
+    int32_t air_power_watts;
+    double leg_spring_stiffness_kn_per_m;
+    double step_length_m;
+    int32_t stryd_power_watts;
+    int32_t reserved_i32_v6;
+    int32_t stryd_temperature_celsius;
+    int32_t stryd_humidity_percent;
+} RTOTelemetrySnapshotV7;
+
 typedef struct RTORoutePointV1 {
     double elapsed_seconds;
     double latitude;
@@ -305,6 +348,13 @@ RTO_CORE_EXPORT double rto_session_duration_v1(
  * Query once when acquiring a FIT, never per frame. */
 RTO_CORE_EXPORT uint64_t rto_session_available_fields_v1(
     const RTOTelemetrySession *session);
+/* Sparse, current FIT weather_conditions at an absolute timestamp. The returned
+ * mask uses RTO_VALID_TEMPERATURE_CELSIUS and RTO_VALID_FIT_HUMIDITY_PERCENT.
+ * A missing reading clears its bit. V1-V7 snapshot layouts stay frozen. */
+#define RTO_VALID_FIT_HUMIDITY_PERCENT (UINT64_C(1) << 30)
+RTO_CORE_EXPORT uint64_t rto_session_fit_weather_v1(
+    const RTOTelemetrySession *session, double timestamp_unix_seconds,
+    int32_t *out_temperature_celsius, int32_t *out_humidity_percent);
 RTO_CORE_EXPORT bool rto_session_sample_v1(
     const RTOTelemetrySession *session,
     double elapsed_seconds,
@@ -339,6 +389,22 @@ RTO_CORE_EXPORT bool rto_session_sample_v6(
     const RTOTelemetrySession *session,
     double elapsed_seconds,
     RTOTelemetrySnapshotV6 *out_snapshot,
+    RTOCoreErrorV1 *out_error);
+
+RTO_CORE_EXPORT bool rto_session_sample_v7(
+    const RTOTelemetrySession *session,
+    double elapsed_seconds,
+    RTOTelemetrySnapshotV7 *out_snapshot,
+    RTOCoreErrorV1 *out_error);
+
+/* Pass the corresponding untrimmed wall time (including stops) to distinguish
+ * both sides of a pause. Only this display sampler fills short gaps between
+ * heart rate (up to 10 s) or power (up to 3 s) observations while the timer runs. */
+RTO_CORE_EXPORT bool rto_session_sample_mapped_v7(
+    const RTOTelemetrySession *session,
+    double active_elapsed_seconds,
+    double wall_elapsed_seconds,
+    RTOTelemetrySnapshotV7 *out_snapshot,
     RTOCoreErrorV1 *out_error);
 
 /* Route points contain only samples whose latitude and longitude are both

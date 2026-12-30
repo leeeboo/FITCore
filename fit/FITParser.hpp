@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace rto::fit {
@@ -53,6 +54,8 @@ struct FITRawRecord {
     std::optional<double> legSpringStiffnessKilonewtonsPerMeter;
     std::optional<double> stepLengthMeters;
     std::optional<int> temperatureCelsius;
+    std::optional<int> strydTemperatureCelsius;
+    std::optional<int> strydHumidityPercent;
 
     bool hasTelemetryPayload() const noexcept;
 };
@@ -68,6 +71,7 @@ struct FITRawEvent {
 
 struct FITRawSession {
     std::optional<std::uint8_t> sport;
+    std::optional<std::uint8_t> subSport;
     std::optional<std::uint32_t> timestamp;
     std::optional<std::uint32_t> startTime;
     std::optional<double> totalElapsedTimeSeconds;
@@ -77,6 +81,8 @@ struct FITRawSession {
 };
 
 struct FITRawLap {
+    std::optional<std::uint8_t> sport;
+    std::optional<std::uint8_t> subSport;
     std::optional<std::uint32_t> timestamp;
     std::optional<std::uint32_t> startTime;
     std::optional<double> totalElapsedTimeSeconds;
@@ -85,6 +91,9 @@ struct FITRawLap {
     std::optional<int> totalCalories;
 };
 
+// Sparse FIT weather_conditions observations, keyed by FIT time.
+using FITWeatherReadings = std::vector<std::pair<std::uint32_t, int>>;
+
 struct FITParseResult {
     std::optional<std::int32_t> fileUTCOffsetSeconds;
     std::vector<FITRawRecord> records;
@@ -92,6 +101,13 @@ struct FITParseResult {
     std::vector<FITRawSession> sessions;
     std::vector<FITRawLap> laps;
     bool hasCorosFileID = false;
+    std::optional<std::uint8_t> fileType;
+    std::size_t fileIDCount = 0;
+    std::size_t lapMessageCount = 0;
+    bool hasSetMessages = false;
+    bool hasRecordCalories = false;
+    FITWeatherReadings weatherTemperatures;
+    FITWeatherReadings weatherHumidities;
 };
 
 struct FITParserOptions {
